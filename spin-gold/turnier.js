@@ -50,7 +50,7 @@
   // ---------- Verschlüsseltes Paket (rye.bin) ----------
   // Aufbau: "RYE1" + 12 Byte IV + AES-256-GCM(gzip(JSON)). Der Schlüssel steht nicht im Repo; er wird
   // einmal pro Gerät eingefügt (oder per Link …#rye=SCHLÜSSEL) und bleibt nur auf dem Gerät.
-  const BUNDLE = "rye.bin", BUNDLE_V = "e429e5b7e8";
+  const BUNDLE = "rye.bin", BUNDLE_V = "88821104d9";
   const b64u = t => { t = String(t || "").trim().replace(/-/g, "+").replace(/_/g, "/").replace(/[^A-Za-z0-9+/]/g, ""); while (t.length % 4) t += "="; return Uint8Array.from(atob(t), c => c.charCodeAt(0)); };
   async function openBundle(keyText) {
     const res = await fetch(BUNDLE + (BUNDLE_V ? "?v=" + BUNDLE_V : ""));
@@ -126,6 +126,7 @@
   function index() {
     BYV = new Map();
     for (const r of DATA || []) {
+      try { Object.defineProperty(r, "_sp", { value: parseSpot(r), enumerable: false, writable: true, configurable: true }); } catch (e) {}
       if (!BYV.has(r.v)) BYV.set(r.v, new Map());
       const cats = BYV.get(r.v);
       if (!cats.has(r.cat)) cats.set(r.cat, new Map());
@@ -161,6 +162,261 @@
     return (k ? [k] : ["s", "o"]).map(z => one(a, b, z)).filter(x => x != null);
   }
 
+  // ==SPOTS-BEGIN== Vorlinie → Chart: jeder Range bekommt einen strukturierten Spot, die Suche wählt den passenden Chart.
+  // Positionen als Abstand zum Button: BU 0, CO 1, HJ 2, LJ/MP 3, UTG+2/MP1 4, UTG+1 5, UTG 6, SB -1, BB -2.
+  const SPOT_LINES = {
+    rfi: "Alle folden zu mir (Open/Push)",
+    vs_open: "Einer öffnet vor mir (Flat/3-Bet)",
+    rejam: "Einer öffnet vor mir (Rejam/Shove)",
+    vs_jam: "Einer jammt vor mir (Open-Shove)",
+    open_call: "Open + Call(s) vor mir (Squeeze/Overcall)",
+    cold_3bet: "Open + 3-Bet vor mir (4-Bet/Cold Call)",
+    vs_3bet: "Ich öffne, einer 3-bettet",
+    vs_squeeze: "Ich öffne, Call + Squeeze",
+    call_rejam: "Ich öffne, einer jammt (Rejam callen)",
+    open_call_jam: "Ich öffne, Overcall + Jam",
+    two_allin: "Zwei All-ins vor mir",
+    bb_vs_limp: "SB limpt, ich bin im BB",
+    hu: "Heads-up",
+  };
+  const DIST9 = { BU: 0, BTN: 0, BUTTON: 0, CO: 1, HJ: 2, LJ: 3, MP: 3, MP2: 3, "UTG+2": 4, UTG2: 4, MP1: 4, "EP+2": 4, "UTG+1": 5, UTG1: 5, "EP+1": 5, UTG: 6, SB: -1, BB: -2 };
+  const GROUPS = { EP: [6, 5, 4], LP: [2, 1, 0], BLINDS: [-1, -2] };
+  const POSNAME = { 0: "BU", 1: "CO", 2: "HJ", 3: "LJ/MP", 4: "UTG+2", 5: "UTG+1", 6: "UTG", "-1": "SB", "-2": "BB" };
+  function posSet(tok, six, src) {
+    let t = String(tok || "").toUpperCase().replace(/\s+/g, "").replace(/[()]/g, "");
+    if (!t) return null;
+    const one = x => {
+      if (six && x === "UTG") return [3];
+      if (src === "pko" && x === "MP") return [4, 3];
+      if (GROUPS[x]) return GROUPS[x];
+      if (DIST9[x] != null) return [DIST9[x]];
+      const m = x.match(/^(UTG|EP)\+?(\d)$/); if (m) return [6 - +m[2]];
+      return null;
+    };
+    const rng = t.match(/^([A-Z0-9+]+)-([A-Z0-9+]+)$/);
+    if (rng) { const a = one(rng[1]), b = one(rng[2]); if (a && b) { const hi = Math.max(...a, ...b), lo = Math.min(...a, ...b); const out = []; for (let i = hi; i >= lo; i--) out.push(i); return new Set(out); } }
+    // "UTG+1/2" = UTG+1 oder UTG+2
+    t = t.replace(/^(UTG|EP)\+(\d)\/(\d)$/, "$1+$2/$1+$3");
+    const parts = t.split("/").map(one);
+    if (parts.some(p => !p)) return null;
+    return new Set(parts.flat());
+  }
+  function stackOf(s) {
+    s = String(s || "").toLowerCase().replace(/,/g, ".");
+    let m = s.match(/(\d+(?:\.\d+)?)\s*(?:bb)?\s*-\s*(\d+(?:\.\d+)?)\s*bbs?\b/); if (m) return [+m[1], +m[2]];
+    m = s.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*bb/); if (m) return [+m[1], +m[2]];
+    m = s.match(/(\d+(?:\.\d+)?)\s*bbs?\s*\+|(\d+(?:\.\d+)?)\s*bb\+/); if (m) return [+(m[1] || m[2]), 250];
+    m = s.match(/<\s*(\d+(?:\.\d+)?)\s*bb/); if (m) return [0, +m[1]];
+    m = s.match(/(\d+(?:\.\d+)?)\s*bbs?\b/); if (m) return [+m[1], +m[1]];
+    return null;
+  }
+  const bpOf = s => { const m = String(s || "").match(/BPWR\s*=?\s*(\d+(?:[.,]\d+)?)/i); return m ? +m[1].replace(",", ".") : null; };
+  function vsSplit(s) { const m = String(s).match(/^\s*(.*?)\s+vs\.?\s+(.*)$/i); return m ? [m[1].trim(), m[2].trim()] : [String(s).trim(), ""]; }
+
+  function parseSpot(r) {
+    const src = r.v === "Bounty Beast Ranges" ? "pko" : r.v === "6Max Hyper SNG" ? "hyper" : r.v === "Tournament Masterclass Expert" ? "mtt" : "cash";
+    const six = src === "hyper";
+    const P = (t) => posSet(t, six, src);
+    const sp = { src, line: null, hero: null, v1: null, v2: null, st: null, vst: null, bp: null, cov: null, flags: [] };
+    const cat = r.cat, vr = r.vr, pos = r.pos, C = cat.toLowerCase(), V = vr.toLowerCase(), Q = pos.toLowerCase();
+    const flag = f => sp.flags.push(f);
+    if (/beginner/i.test(pos)) flag("Einsteiger");
+    if (/fish|exploit/i.test(pos + vr)) flag("gegen Fisch");
+    if (/icmizer/i.test(vr)) flag("ICMIZER");
+    if (/\bhrc\b/i.test(vr)) flag("HRC");
+    if (/3b only/i.test(pos)) flag("nur 3-Bet");
+    if (/non ko/i.test(pos)) flag("ohne Bounty");
+    if (src === "cash") return null;
+
+    // ---- Heads-up (TMX und Hyper gleich aufgebaut)
+    if (/^hu\b|hu ranges/i.test(cat)) {
+      sp.line = "hu"; sp.st = stackOf(pos) || stackOf(vr);
+      const oop = /oop/i.test(vr);
+      sp.hero = new Set([oop ? -2 : -1]);
+      sp.facing = oop ? (/limp/i.test(pos) ? "limp" : "raise") : "first";
+      return sp;
+    }
+    // ---- ICM-Tabellen (feste Stack-Verteilungen): nur bei ICM-Spots vorschlagen
+    if (/icm ranges/i.test(cat)) {
+      flag("ICM"); sp.icm = true;
+      const p = pos.replace(/\s*-\s*/g, " ").replace(/(\d+)\s*BB/gi, "$1BB");
+      const [h, v] = vsSplit(p);
+      const hp = h.match(/^(UTG|UT|HJ|MP|CO|BTN|BU|SB|BB)(?=\d|\s|$)/i);
+      const hst = h.match(/(\d+)BB/i);
+      sp.hero = hp ? P(hp[1].replace(/^UT$/i, "UTG")) : null; sp.st = hst ? [+hst[1], +hst[1]] : null;
+      if (/limp|complete/i.test(pos) && /^BB/i.test(pos)) { sp.line = "bb_vs_limp"; sp.hero = new Set([-2]); return sp; }
+      if (/3 handed bubble/i.test(vr)) {
+        sp.hero = P((pos.match(/^(BU|SB|BB)/i) || [])[1]);
+        sp.line = /all in|minraise|minopen/i.test(pos) && /vs/i.test(pos) ? (/all in/i.test(pos) ? "vs_jam" : "vs_open") : "rfi";
+        const vp = pos.match(/vs\s+(BU|SB|BB)/i); sp.v1 = vp ? P(vp[1]) : null;
+        return sp;
+      }
+      if (/^openraising/i.test(vr)) {
+        if (/2\.5x raise|sb raise|sb open|openraise/i.test(pos) && /^BB/i.test(pos)) { sp.line = "vs_open"; sp.hero = new Set([-2]); sp.v1 = new Set([-1]); return sp; }
+        sp.line = "rfi"; const vp = v.match(/^(UTG|HJ|MP|CO|BTN|BU|SB|BB)/i); sp.behind = vp ? P(vp[1]) : null; return sp;
+      }
+      sp.line = /squeeze/i.test(pos) ? "open_call" : "vs_open";
+      const vp = v.match(/^(EP|UTG|UT75BB|HJ|MP|CO|BTN|BU|SB|BB)/i); sp.v1 = vp ? P(vp[1].replace(/^UT75BB$/i, "UTG")) : null;
+      if (/limp/i.test(pos)) { sp.line = "bb_vs_limp"; }
+      return sp;
+    }
+
+    if (src === "mtt") {
+      if (C === "openraising") { sp.line = "rfi"; sp.st = stackOf(vr); sp.hero = P(pos.replace(/\*.*$/, "")); return sp; }
+      if (C.startsWith("flatting")) { const [h, v] = vsSplit(pos.replace(/\s*3B ONLY/i, "")); sp.line = "vs_open"; sp.st = stackOf(vr); sp.hero = P(h); sp.v1 = P(v); return sp; }
+      if (C === "rejamming") { const [h, v] = vsSplit(pos); sp.line = "rejam"; sp.st = [12, 30]; sp.hero = P(h); sp.v1 = P(v); return sp; }
+      if (C === "calling rejams") { const [h, v] = vsSplit(pos); sp.line = "call_rejam"; sp.st = [12, 30]; sp.hero = P(h); sp.v1 = P(v); return sp; }
+      if (C === "squeezing") {
+        if (/defending vs squeeze/i.test(vr)) { sp.line = "vs_squeeze"; sp.st = stackOf(vr); sp.hero = P(pos); return sp; }
+        sp.line = "open_call"; sp.st = stackOf(vr);
+        const m = pos.match(/^(\w+)\s+vs\s+(\d+)bb\s+(\w+)\s+open\s*\+\s*(\w+)\s+flat/i);
+        if (m) { sp.hero = P(m[1]); sp.vst = [+m[2], +m[2]]; sp.v1 = P(m[3]); sp.v2 = P(m[4]); return sp; }
+        const [h, v] = vsSplit(pos); sp.hero = P(h);
+        const vv = v.replace(/\s+OR\s+.*$/i, "").split("/"); sp.v1 = P(vv[0]); sp.v2 = vv[1] ? P(vv[1]) : null; return sp;
+      }
+      if (C === "multi-way") {
+        sp.line = "open_call"; sp.st = stackOf(vr);
+        const m = pos.match(/^(\w+(?:\+\d)?)\s+vs\s+([\w+]+)\s+open\s*(?:and|\+|&)\s*([\w+/]+)\s+(?:flat|flatcall|overcall)/i);
+        if (m) { sp.hero = P(m[1]); sp.v1 = P(m[2]); sp.v2 = P(m[3]); }
+        return sp;
+      }
+      if (C.startsWith("4b")) {
+        sp.line = "cold_3bet"; sp.st = stackOf(vr);
+        if (/5bet/i.test(pos)) { sp.hero = new Set([-2]); sp.v1 = new Set([1]); sp.v2 = new Set([0]); flag("5-Bet nach SB-4-Bet"); return sp; }
+        const [h, v] = vsSplit(pos.replace(/\s*&.*$/, ""));
+        sp.hero = P(h.replace(/\s+/g, ""));
+        const vv = v.replace(/\s+/g, "").split("/");
+        if (vv.length === 2) { sp.v1 = P(vv[0]); sp.v2 = P(vv[1]); }
+        else if (vv.length === 3) { sp.v1 = P(vv[0] + "/" + vv[1].split("-")[0]); sp.v2 = P(vv[1].split("-")[1] || vv[2]); }
+        else sp.v1 = P(vv[0]);
+        // Schreibweise „UTG+1/2-MP“: Opener UTG+1/2, 3-Bettor MP
+        const m = v.replace(/\s+/g, "").match(/^(.*)-(\w+)$/); if (m && !sp.v2) { sp.v1 = P(m[1]); sp.v2 = P(m[2]); }
+        return sp;
+      }
+      if (C === "defending") {
+        if (/limp/i.test(vr)) { sp.line = "bb_vs_limp"; sp.hero = new Set([-2]); sp.st = stackOf(pos); return sp; }
+        sp.line = "open_call"; sp.hero = new Set([-2]); sp.size = pos.replace(/^vs\s*/i, "");
+        const m = vr.match(/vs\s+(\w+)\s*(?:\+\s*([\w/]+))?/i);
+        if (m) { sp.v1 = P(m[1]); sp.v2 = m[2] ? P(m[2]) : GROUPS.EP && new Set([6, 5, 4, 3, 2, 1, 0]); }
+        flag("Open-Größe " + sp.size);
+        return sp;
+      }
+    }
+
+    if (src === "hyper") {
+      if (/openraise/i.test(vr)) { sp.line = "rfi"; sp.st = stackOf(vr); sp.hero = P(pos); return sp; }
+      if (/pushing/i.test(vr)) { sp.line = "rfi"; sp.st = stackOf(vr); sp.hero = P(pos); flag("Push"); return sp; }
+      if (/flatting/i.test(C)) { const m = vr.match(/(\d+-\d+)b?b?\s+(\w+)\s+vs/i); sp.line = "vs_open"; sp.st = stackOf(m ? m[1] + "bb" : vr); sp.hero = P(m ? m[2] : ""); sp.v1 = P(pos); return sp; }
+      if (/vs 3bets/i.test(C)) { const m = vr.match(/(\d+-\d+)bb\s+(\w+)\s+vs/i); sp.line = "vs_3bet"; sp.st = stackOf(vr); sp.hero = P(m ? m[2] : ""); sp.v1 = P(pos); return sp; }
+      if (/^rejamming/i.test(C)) { const m = vr.match(/(SB|BB|BTN|CO|HJ)\s+vs/i); sp.line = "rejam"; sp.st = [10, 25]; sp.hero = P(m ? m[1] : ""); sp.v1 = P(pos); return sp; }
+      if (/call vs rejams/i.test(C)) { const m = vr.match(/^(\w+)\s+vs/i); sp.line = "call_rejam"; sp.st = [10, 25]; sp.hero = P(m ? m[1] : ""); sp.v1 = P(pos); return sp; }
+      if (/sb strategy/i.test(C)) { sp.line = "vs_open"; sp.hero = new Set([-1]); sp.v1 = P(pos.replace(/^vs\s*/i, "")); sp.st = [10, 25]; return sp; }
+      if (/bb strategy/i.test(C)) {
+        if (/limp/i.test(vr)) { sp.line = "bb_vs_limp"; sp.hero = new Set([-2]); sp.st = stackOf(pos); return sp; }
+        sp.line = "vs_open"; sp.hero = new Set([-2]); sp.v1 = null; sp.openPct = parseFloat(pos.replace(/[^\d.]/g, "")); sp.st = [10, 25]; flag("Opener öffnet " + pos.replace(/^vs\s*/i, "")); return sp;
+      }
+      if (/multi-way/i.test(C)) { const [h, v] = vsSplit(pos); const vv = v.split("/"); sp.line = "open_call"; sp.st = stackOf(vr); sp.hero = P(h); sp.v1 = P(vv[0]); sp.v2 = vv[1] ? P(vv[1]) : null; return sp; }
+    }
+
+    if (src === "pko") {
+      sp.bp = bpOf(pos) ?? bpOf(vr);
+      if (/covered/i.test(vr) && !/covering/i.test(vr)) sp.cov = "covered";
+      if (/covering/i.test(vr)) sp.cov = "covering";
+      if (C === "openraising") {
+        const m = pos.match(/^(\w+)\s+BPWR/i);
+        sp.line = "rfi"; sp.st = stackOf(vr); sp.hero = P(m ? m[1] : (/^SB/i.test(vr) ? "SB" : "")); return sp;
+      }
+      if (C === "pushing") { sp.line = "rfi"; sp.st = stackOf(vr); sp.hero = P(pos); sp.bp = null; flag("Push, BPWR in der Legende"); return sp; }
+      if (C.startsWith("rfi vs overcall")) {
+        sp.line = "open_call_jam"; sp.st = stackOf(vr) || [20, 20];
+        const hm = vr.match(/Multiway\s+(\w+)/i); sp.hero = P(hm ? hm[1] : "");
+        const m = pos.match(/vs\s+(\w+)\s+(?:overcall|flat)\s+and\s+(\w+)\s+jam/i);
+        if (m) { sp.v1 = P(m[1]); sp.v2 = P(m[2]); }
+        return sp;
+      }
+      if (/^3b vs/i.test(C)) {
+        sp.line = "vs_open"; sp.hero = P(pos); sp.vst = [20, 20];
+        const m = vr.match(/vs\s+([\w-]+)\s*\(/i); sp.v1 = P(m ? m[1] : (C.match(/vs\s+(\w+)/i) || [])[1]);
+        if (!sp.v1) sp.v1 = P((C.match(/vs\s+(\w+)/i) || [])[1]);
+        const b = vr.match(/\((\d+(?:\.\d+)?)\s*startbount/i); sp.vbounty = b ? +b[1] : null; flag(`Opener ${b ? b[1] : "?"} Start-Bounty`);
+        return sp;
+      }
+      if (C.startsWith("rejamming when covered")) {
+        sp.line = "rejam"; sp.cov = "covered";
+        const m = vr.match(/in\s+(BB|SB|BU)\b/i) || vr.match(/^(BB|SB|BU)\s+Rejam/i);
+        sp.hero = P(m ? m[1] : ""); sp.st = stackOf(vr); sp.v1 = P(pos.replace(/^vs\s*/i, ""));
+        return sp;
+      }
+      if (C.startsWith("rejamming when covering")) {
+        sp.line = "rejam"; sp.cov = "covering";
+        const m = vr.match(/,\s*(BB|SB|BU)\s+vs/i); sp.hero = P(m ? m[1] : ""); sp.vst = stackOf(vr); sp.v1 = P(pos.replace(/^vs\s*/i, ""));
+        return sp;
+      }
+      if (C.startsWith("3b lp vs")) {
+        const m = vr.match(/^(\w+)\s+3bet\s+vs\s+(\d+)bb/i);
+        sp.line = "vs_open"; sp.hero = P(m ? m[1] : ""); sp.vst = m ? [+m[2], +m[2] + 10] : [30, 40]; sp.v1 = P(pos.replace(/^vs\s*/i, "")); sp.bp = bpOf(vr);
+        return sp;
+      }
+      if (C.startsWith("multiway ai")) {
+        sp.line = "two_allin";
+        const m = pos.match(/BPWR\s*([\d.]+)\s*and\s*([\d.]+)/i); if (m) { sp.bp = +m[1]; sp.bp2 = +m[2]; }
+        sp.vst = [15, 15]; sp.v2st = /deeper/i.test(vr) ? [30, 30] : [15, 15];
+        return sp;
+      }
+      if (/^vs (\w+) (\d+)bb$/i.test(cat)) {
+        const m = vr.match(/^([\w/]+)\s+vs\s+(\d+)bb\s+(\w+)\s+shortstack/i);
+        sp.line = "vs_jam"; sp.hero = P(m ? m[1] : ""); sp.vst = m ? [+m[2], +m[2]] : null; sp.v1 = P(m ? m[3] : ""); sp.st = stackOf((vr.match(/we have\s+(\d+bb)/i) || [])[1]);
+        sp.cov = "bb_covers"; if (/non ko/i.test(pos)) sp.bp = 0;
+        return sp;
+      }
+      if (/^sb fi/i.test(C)) { sp.line = "rfi"; sp.hero = new Set([-1]); sp.st = stackOf(cat); sp.cov = "covering"; flag(pos.replace(/^vs\s*/i, "gegen ")); return sp; }
+    }
+    return sp.line ? sp : null;
+  }
+
+  // Suche: q = {fmt: "mtt"|"pko"|"hyper", line, hero, v1, v2, st, vst, bp, bp2, six}
+  const RELATED = { vs_open: ["vs_open", "rejam"], rejam: ["rejam", "vs_open"] };
+  const inSet = (s, x) => !s || x == null || s.has(x);
+  const gap = (iv, x) => !iv || x == null ? 0 : x < iv[0] ? iv[0] - x : x > iv[1] ? x - iv[1] : 0;
+  function findSpots(all, q) {
+    const lines = RELATED[q.line] || [q.line];
+    const out = [];
+    for (const r of all) {
+      const sp = r._sp; if (!sp || !lines.includes(sp.line)) continue;
+      if (sp.icm && !q.icm) continue;
+      if (!inSet(sp.hero, q.hero) || (sp.line !== "cold_3bet" && !inSet(sp.v1, q.v1))) continue;
+      if (sp.line === "cold_3bet") { const u = new Set([...(sp.v1 || []), ...(sp.v2 || [])]); if (u.size && [q.v1, q.v2].some(x => x != null && !u.has(x))) continue; }
+      else if (sp.v2 && q.v2 != null && !sp.v2.has(q.v2)) continue;
+      let s = 0;
+      // Quelle passend zum Format
+      const want = q.fmt === "pko" ? "pko" : q.six ? "hyper" : "mtt";
+      if (sp.src !== want) {
+        // Bounty-Spots dürfen auf normale Turnier-Charts zurückfallen, normale Turniere nie auf Bounty-Charts
+        if (want === "pko" && sp.src === "mtt") s += 12; else if (want === "hyper" && sp.src === "mtt") s += 25; else continue;
+      }
+      if (sp.line !== q.line) s += 4;
+      if (!sp.hero) s += 3; if (q.v1 != null && !sp.v1) s += 3;
+      if (sp.line === "hu" && q.facing && sp.facing !== q.facing) s += 30;
+      if (q.st != null) s += sp.st ? gap(sp.st, q.st) * 1.2 + Math.min(2, (sp.st[1] - sp.st[0]) / 40) : 2; // genaue Stacktiefe bevorzugen
+      if (q.vst != null) s += sp.vst ? gap(sp.vst, q.vst) * 1.2 : 1;
+      if (sp.behind && q.behind != null && !sp.behind.has(q.behind)) s += 3;
+      if (q.fmt === "pko") {
+        if (sp.bp != null && q.bp != null) s += Math.abs(sp.bp - q.bp) * 4; else if (sp.bp != null && sp.bp > 0 && q.bp == null) s += 2;
+        if (sp.bp === 0) s += 6; // „compare non KO“ nur als Vergleich
+        if (sp.bp2 != null && q.bp2 != null) s += Math.abs(sp.bp2 - q.bp2) * 4;
+        if (sp.cov && q.cov && sp.cov !== q.cov && !(sp.cov === "bb_covers")) s += 8;
+        if (sp.v2st && q.v2st != null) s += gap(sp.v2st, q.v2st) * 1.2;
+        if (sp.vbounty != null && q.vb != null) s += Math.abs(sp.vbounty - q.vb) * 4;
+      }
+      for (const f of sp.flags) if (/Einsteiger|Fisch|ICMIZER|nur 3-Bet|ohne Bounty|5-Bet/.test(f)) s += f === "ICMIZER" ? 1 : 5;
+      if (q.size && sp.size) s += sp.size.replace(/\s/g, "") === q.size.replace(/\s/g, "") ? 0 : 3;
+      out.push({ r, s: Math.round(s * 10) / 10 });
+    }
+    out.sort((a, b) => a.s - b.s);
+    return out;
+  }
+  // ==SPOTS-END==
+
   // ---------- Darstellung ----------
   const root = document.createElement("div");
   root.id = "ryeCharts"; root.hidden = true;
@@ -182,6 +438,16 @@
     #ryeCharts .rye-band.r { background: var(--bad-soft, #f6dad7); color: var(--bad, #b3261e); }
     #ryeCharts .rye-band.y { background: var(--warn-soft, #f7e3cf); color: var(--warn, #a0520f); }
     #ryeCharts .rye-band.g { background: var(--ok-soft, #d8efe1); color: var(--ok, #1d7a47); }
+    #ryeCharts .rye-find { display: grid; gap: 8px; margin-bottom: 4px; }
+    #ryeCharts .rye-find .chiprow .field { max-width: 150px; }
+    #ryeCharts .rye-find .chiprow .field.rye-wide { max-width: none; }
+    #ryeCharts .rye-res { display: grid; gap: 6px; }
+    #ryeCharts .rye-res button { text-align: left; display: flex; gap: 4px 8px; align-items: baseline; flex-wrap: wrap; border-radius: 10px; padding: 6px 10px; font-size: 13px; line-height: 1.3; font-weight: 500; }
+    #ryeCharts .rye-res small { color: var(--muted); }
+    #ryeCharts .rye-q { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 5px; }
+    #ryeCharts .rye-q.g { background: var(--ok-soft, #d8efe1); color: var(--ok, #1d7a47); }
+    #ryeCharts .rye-q.y { background: var(--warn-soft, #f7e3cf); color: var(--warn, #a0520f); }
+    #ryeCharts .rye-q.r { background: var(--bad-soft, #f6dad7); color: var(--bad, #b3261e); }
     #ryeCharts .rye-mixed { font-family: var(--font-mono); font-size: 12.5px; color: var(--muted); }
     #ryeCharts .rye-nots { display: grid; gap: 10px; font-size: 13.5px; }
     #ryeCharts .rye-nots > div { display: grid; gap: 2px; min-width: 0; }
@@ -198,6 +464,28 @@
   <div class="tool" id="ryeTool" hidden>
     <div class="left">
       <div class="controls">
+        <details class="chips rye-find" id="ryeFind" open>
+          <summary>Chart zur Vorlinie finden</summary>
+          <div class="chiprow"><label class="field rye-wide" for="ryFLine">Vorlinie<select id="ryFLine"></select></label></div>
+          <div class="chiprow">
+            <label class="field" for="ryFTable" id="ryFTableW">Tisch<select id="ryFTable"><option value="9">9-max</option><option value="6">6-max (Hyper)</option></select></label>
+            <label class="field" for="ryFHero" id="ryFHeroW">Meine Position<select id="ryFHero"></select></label>
+            <label class="field" for="ryFV1" id="ryFV1W"><span id="ryFV1L">Gegner</span><select id="ryFV1"></select></label>
+            <label class="field" for="ryFV2" id="ryFV2W"><span id="ryFV2L">Zweiter Gegner</span><select id="ryFV2"></select></label>
+            <label class="field" for="ryFFacing" id="ryFFacingW">Gegner macht<select id="ryFFacing"><option value="raise">Raise</option><option value="limp">Limp</option></select></label>
+          </div>
+          <div class="chiprow">
+            <label class="field" for="ryFSt" id="ryFStW">Mein Stack (BB)<input id="ryFSt" type="number" inputmode="decimal" min="1" step="any"></label>
+            <label class="field" for="ryFVst" id="ryFVstW"><span id="ryFVstL">Stack Gegner (BB)</span><input id="ryFVst" type="number" inputmode="decimal" min="1" step="any"></label>
+            <label class="field" for="ryFV2st" id="ryFV2stW">Stack 2. Jammer (BB)<input id="ryFV2st" type="number" inputmode="decimal" min="1" step="any"></label>
+            <label class="field" for="ryFBp" id="ryFBpW"><span id="ryFBpL">BPWR Gegner</span><input id="ryFBp" type="number" inputmode="decimal" min="0" step="any"></label>
+            <label class="field" for="ryFBp2" id="ryFBp2W">BPWR 2. Jammer<input id="ryFBp2" type="number" inputmode="decimal" min="0" step="any"></label>
+            <label class="field" for="ryFVb" id="ryFVbW">Bounty Opener (× Start)<input id="ryFVb" type="number" inputmode="decimal" min="0" step="any"></label>
+            <label class="field" for="ryFCov" id="ryFCovW">Deckung<select id="ryFCov"><option value="">egal</option><option value="covered">Ich bin gedeckt</option><option value="covering">Ich decke</option></select></label>
+          </div>
+          <div class="row-btns"><button class="btn primary" type="button" id="ryFGo">Chart finden</button></div>
+          <div class="rye-res" id="ryFOut" aria-live="polite"></div>
+        </details>
         <div class="row" id="ryeSrcRow"><h3>Quelle</h3><div class="seg" id="ryeSrc" role="group"></div></div>
         <div class="row"><label class="field rye-wide" for="ryeQ">Suchen (z. B. „BB covers“, „20bb“, „Squeez“)<input id="ryeQ" type="search" autocomplete="off" placeholder="Stichwort"></label><div class="rye-hits" id="ryeHits"></div></div>
         <div class="row"><h3>Spot</h3><div class="seg" id="ryeCat" role="group"></div></div>
@@ -266,6 +554,71 @@
   const bpSaved = lsGet("rye-bp", null);
   if (bpSaved) for (const [k, v] of Object.entries(bpSaved)) { const i = el(k); if (i) i.type === "checkbox" ? (i.checked = !!v) : (i.value = v); }
 
+  // ---------- Vorlinie → Chart (Formular) ----------
+  const LINES_BY_MODE = { mtt: ["rfi", "vs_open", "rejam", "open_call", "cold_3bet", "vs_3bet", "vs_squeeze", "call_rejam", "bb_vs_limp", "hu"], pko: ["rfi", "vs_open", "rejam", "vs_jam", "open_call_jam", "two_allin", "open_call", "call_rejam", "bb_vs_limp"] };
+  const NEED = { // welche Felder je Vorlinie: [Held, Gegner1-Label, Gegner2-Label, Gegnerstack-Label]
+    rfi: [1, 0, 0, 0], vs_open: [1, "Opener", 0, "Stack Opener (BB)"], rejam: [1, "Opener", 0, "Stack Opener (BB)"], vs_jam: [1, "Jammer", 0, "Jam-Größe (BB)"],
+    open_call: [1, "Opener", "Caller", 0], cold_3bet: [1, "Opener", "3-Bettor", 0], vs_3bet: [1, "3-Bettor", 0, 0], vs_squeeze: [1, 0, 0, 0],
+    call_rejam: [1, "Rejammer", 0, 0], open_call_jam: [1, "Overcaller", "Jammer", 0], two_allin: [0, 0, 0, "Stack 1. Jammer (BB)"], bb_vs_limp: [0, 0, 0, 0], hu: [1, 0, 0, 0],
+  };
+  const POS9 = [[6, "UTG"], [5, "UTG+1"], [4, "UTG+2"], [3, "LJ/MP"], [2, "HJ"], [1, "CO"], [0, "BU"], [-1, "SB"], [-2, "BB"]];
+  const POS6 = [[3, "UTG"], [2, "HJ"], [1, "CO"], [0, "BU"], [-1, "SB"], [-2, "BB"]];
+  const fsv = Object.assign({ line: "vs_open", table: "9", hero: "-2", v1: "6", v2: "", facing: "raise", st: "25", vst: "", v2st: "", bp: "1", bp2: "1", vb: "1", cov: "" }, lsGet("rye-find", {}));
+  const FIDS = { line: "ryFLine", table: "ryFTable", hero: "ryFHero", v1: "ryFV1", v2: "ryFV2", facing: "ryFFacing", st: "ryFSt", vst: "ryFVst", v2st: "ryFV2st", bp: "ryFBp", bp2: "ryFBp2", vb: "ryFVb", cov: "ryFCov" };
+  function renderFind() {
+    const mode = cc.game, line = LINES_BY_MODE[mode].includes(fsv.line) ? fsv.line : (fsv.line = "rfi");
+    el("ryFLine").innerHTML = LINES_BY_MODE[mode].map(k => `<option value="${k}"${k === line ? " selected" : ""}>${esc(SPOT_LINES[k])}</option>`).join("");
+    const six = mode === "mtt" && fsv.table === "6", P = six ? POS6 : POS9;
+    const opts = (cur, blank) => (blank ? `<option value="">–</option>` : "") + P.map(([v, l]) => `<option value="${v}"${String(v) === String(cur) ? " selected" : ""}>${l}</option>`).join("");
+    const heroP = line === "hu" ? [[-1, "SB"], [-2, "BB"]] : P;
+    el("ryFHero").innerHTML = heroP.map(([v, l]) => `<option value="${v}"${String(v) === String(fsv.hero) ? " selected" : ""}>${l}</option>`).join("");
+    if (!heroP.some(([v]) => String(v) === String(fsv.hero))) { fsv.hero = String(heroP[heroP.length - 1][0]); el("ryFHero").value = fsv.hero; }
+    el("ryFV1").innerHTML = opts(fsv.v1); el("ryFV2").innerHTML = opts(fsv.v2, true);
+    const n = NEED[line], pko = mode === "pko";
+    el("ryFTableW").hidden = mode !== "mtt";
+    el("ryFHeroW").hidden = !n[0]; el("ryFV1W").hidden = !n[1]; el("ryFV2W").hidden = !n[2];
+    if (n[1]) el("ryFV1L").textContent = n[1]; if (n[2]) el("ryFV2L").textContent = n[2];
+    el("ryFFacingW").hidden = !(line === "hu" && fsv.hero === "-2");
+    el("ryFStW").hidden = line === "two_allin";
+    el("ryFVstW").hidden = !n[3] || (!pko && line !== "vs_jam"); if (n[3]) el("ryFVstL").textContent = n[3];
+    el("ryFV2stW").hidden = line !== "two_allin";
+    el("ryFBpW").hidden = !pko || !["vs_jam", "rejam", "rfi", "two_allin"].includes(line); el("ryFBpL").textContent = line === "two_allin" ? "BPWR 1. Jammer" : line === "rfi" ? "BPWR (wer dich deckt)" : "BPWR Gegner";
+    el("ryFBp2W").hidden = !(pko && line === "two_allin");
+    el("ryFVbW").hidden = !(pko && line === "vs_open");
+    el("ryFCovW").hidden = !(pko && ["rfi", "rejam"].includes(line));
+    for (const [k, id] of Object.entries(FIDS)) { const i = el(id); if (i.tagName === "INPUT") i.value = fsv[k] ?? ""; else if ([...i.options].some(o => o.value === String(fsv[k]))) i.value = String(fsv[k]); }
+  }
+  for (const [k, id] of Object.entries(FIDS)) el(id).addEventListener(el(id).tagName === "INPUT" ? "input" : "change", e => { fsv[k] = e.target.value; lsSet("rye-find", fsv); if (["line", "table", "hero"].includes(k)) renderFind(); });
+  const numOrNull = v => { const x = parseFloat(String(v ?? "").replace(",", ".")); return Number.isFinite(x) ? x : null; };
+  function findQuery() {
+    const mode = cc.game, line = fsv.line, n = NEED[line], pko = mode === "pko";
+    const q = { fmt: pko ? "pko" : "mtt", six: mode === "mtt" && fsv.table === "6", line };
+    if (n[0]) q.hero = +fsv.hero; if (line === "bb_vs_limp") q.hero = -2;
+    if (n[1]) q.v1 = +fsv.v1; if (n[2] && fsv.v2 !== "") q.v2 = +fsv.v2;
+    if (line !== "two_allin") q.st = numOrNull(fsv.st);
+    if (n[3] && (pko || line === "vs_jam")) q.vst = numOrNull(fsv.vst);
+    if (line === "hu") q.facing = fsv.hero === "-1" ? "first" : fsv.facing;
+    if (pko) { q.bp = ["vs_jam", "rejam", "rfi", "two_allin"].includes(line) ? numOrNull(fsv.bp) : null; if (line === "two_allin") { q.bp2 = numOrNull(fsv.bp2); q.v2st = numOrNull(fsv.v2st); } if (line === "vs_open") q.vb = numOrNull(fsv.vb); if (fsv.cov) q.cov = fsv.cov; }
+    return q;
+  }
+  const NOCHART = { vs_3bet: "Die Masterclass hat keine Charts für „Ich öffne, einer 3-bettet“ (außer gegen einen Squeeze). Dafür gelten die Regeln E3/E4 aus dem Strategiedokument.", vs_jam: "Für normale Turniere gibt es keinen Chart gegen einen Open-Shove; nimm die Regeln D2 (Calling All-ins).", };
+  function runFind() {
+    const q = findQuery(), res = findSpots(DATA || [], q).slice(0, 4), out = el("ryFOut");
+    if (!res.length) { out.innerHTML = `<p class="hint">Für diese Vorlinie gibt es keinen Chart in deiner Range-Datenbank.${NOCHART[q.line] ? " " + esc(NOCHART[q.line]) : ""}</p>`; return; }
+    const qual = s => s < 1 ? ["g", "passt genau"] : s < 6 ? ["g", "passt"] : s < 15 ? ["y", "ähnlich"] : ["r", "nur grob ähnlich"];
+    out.innerHTML = res.map((x, i) => { const [c, t] = qual(x.s); const other = (cc.game === "pko" && x.r.v !== "Bounty Beast Ranges") ? " · Turnier-Chart (kein Bounty-Chart vorhanden)" : (cc.game === "mtt" && x.r.v === "6Max Hyper SNG" && !q.six) ? " · 6-max" : "";
+      return `<button type="button" class="btn" data-f="${i}"><span class="rye-q ${c}">${t}</span>${esc(x.r.cat)} · ${esc(x.r.vr)} · ${esc(x.r.pos)}<small>${esc((x.r._sp?.flags || []).join(", "))}${other}</small></button>`; }).join("");
+    out.querySelectorAll("[data-f]").forEach(b => b.onclick = () => showRange(res[+b.dataset.f].r));
+    showRange(res[0].r);
+  }
+  function showRange(r) {
+    const mode = r.v === "Bounty Beast Ranges" ? "pko" : "mtt";
+    st.src[mode] = r.v; st.sel[r.v] = { cat: r.cat, vr: r.vr, pos: r.pos }; st.focus = null; save();
+    if (cc.game !== mode) { renderFind.keep = true; cc.game = mode; window.renderCashCharts(); } else render();
+    el("ryeTitle")?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  }
+  el("ryFGo").onclick = runFind;
+
   const segBtns = (box, opts, cur, onPick) => {
     box.innerHTML = opts.map(([v, l], i) => `<button type="button" class="btn" data-i="${i}" aria-pressed="${v === cur}">${esc(l)}</button>`).join("");
     box.querySelectorAll("[data-i]").forEach(b => b.onclick = () => onPick(opts[+b.dataset.i][0]));
@@ -307,6 +660,7 @@
       if (has) el("ryeDropSub").innerHTML = `Geladen sind: ${esc([...BYV.keys()].join(", "))}. Für ${MODES[mode].label} brauchst du ${esc(MODES[mode].viewers.map(x => x[0]).join(" oder "))}; am einfachsten <span class="mono">alle_ranges.json</span>.`;
       return;
     }
+    if (renderFind.mode !== mode) { renderFind.mode = mode; if (!renderFind.keep) el("ryFOut").replaceChildren(); renderFind.keep = false; renderFind(); }
     const cur = current(mode), { r, s } = cur;
     el("ryeSrcRow").hidden = vs.length < 2;
     segBtns(el("ryeSrc"), vs, cur.v, v => { st.src[mode] = v; st.focus = null; save(); render(); });
@@ -425,7 +779,11 @@
     viewers: () => [...BYV.keys()],
     find: (f = {}) => (DATA || []).filter(r => (!f.viewer || r.v === f.viewer) && (!f.category || r.cat === f.category) && (!f.variant || r.vr === f.variant) && (!f.position || r.pos === f.position)),
     actionsFor: (r, hand) => { const i = parseHand(hand)[0]; return i == null ? [] : cellParts(r, i, null).map(p => ({ name: r.a[p.k].n, f: p.f })); },
-    show: r => { cc.game = r.v === "Bounty Beast Ranges" ? "pko" : "mtt"; select(r); window.renderCashCharts(); },
+    show: r => showRange(r),
+    lines: SPOT_LINES,
+    spotOf: r => r && r._sp,
+    // q: {fmt:"mtt"|"pko", six, line, hero, v1, v2, st, vst, bp, bp2, v2st, vb, cov, facing}; Positionen als Abstand zum Button (BU 0, CO 1, HJ 2, LJ 3, UTG+2 4, UTG+1 5, UTG 6, SB -1, BB -2)
+    findSpot: q => findSpots(DATA || [], q),
   };
   window.RYE.ready = dbGet().then(async d => {
     DATA = Array.isArray(d) ? d : []; index();
