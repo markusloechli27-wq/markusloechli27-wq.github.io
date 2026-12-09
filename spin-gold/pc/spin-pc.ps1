@@ -2,8 +2,8 @@
 # Holt seine Aufgaben von GitHub Pages (spin-auftrag-pc.json), rechnet sie mit mehreren Kernen gleichzeitig und
 # schreibt die Ergebnisse nach ergebnis-pc.jsonl in diesem Ordner. Erst die Preflop-Lösungen (mr2), dann Flops (cbet).
 # Abbrechen geht jederzeit (Fenster schließen); beim nächsten Start geht es dort weiter, wo es aufgehört hat.
-# Läuft nie neben GGPoker: Ist der GG-Client offen, startet das Skript nicht; wird er geöffnet, beendet es alle
-# Rechnungen sofort und sich selbst.
+# Läuft nie neben GGPoker: Ist der GG-Client offen, wartet das Skript; wird er geöffnet, beendet es alle Rechnungen
+# sofort und rechnet von selbst weiter, sobald GG wieder geschlossen ist.
 param([int]$Kerne = 0, [int]$SpeicherProzent = 70, [int]$Max = 0, [switch]$NurFlops)   # Max: stop after that many results (test)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -28,6 +28,10 @@ function Fetch($p, $file, $want) {   # download and, if a version is named, chec
 # ---- never next to GGPoker ----
 $GG = '(?i)^gg|ggnet|ggpoker|pokercraft|nsus'
 function GGOffen { [bool](Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $GG }) }
+function GGPause($grund) {   # stop everything, wait until the GG client is closed, then carry on
+  AllesStoppen; Log $grund
+  while (GGOffen) { Start-Sleep -Seconds 30 }
+  Log 'GGPoker geschlossen: in einer Minute geht es weiter.'; Start-Sleep -Seconds 60 }
 $running = New-Object System.Collections.ArrayList
 function AllesStoppen { foreach ($r in $running) { try { if (-not $r.p.HasExited) { $r.p.Kill() } } catch {} }; $running.Clear()
   Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(mr2|cbet)-x86' } | Stop-Process -Force -ErrorAction SilentlyContinue }
@@ -53,7 +57,7 @@ public static class SpinJob {
   $jobOk = [SpinJob]::Init(); [SpinJob]::Wach()
 } catch { $jobOk = $false }
 AllesStoppen   # leftovers of an earlier run
-if (GGOffen) { Log 'GGPoker ist offen. Der Rechner startet nicht neben dem GG-Client. Bitte GG schließen und neu starten.'; Read-Host 'Enter zum Beenden'; exit 1 }
+if (GGOffen) { GGPause 'GGPoker ist offen. Der Rechner wartet, bis GG geschlossen ist, und startet dann von selbst.' }
 
 # ---- machine ----
 $cs = Get-CimInstance Win32_ComputerSystem
@@ -110,8 +114,11 @@ $job = $null; $exeM = $null; $exeC = $null
 function Vorbereiten {
   $script:job = Invoke-RestMethod -UseBasicParsing -Uri (Url 'src/spin-auftrag-pc.json') -TimeoutSec 120
   if ($script:job.worker -and (Sha12 $PSCommandPath) -ne $script:job.worker) {   # a newer version of this script: load it and start it again
-    Fetch 'pc/spin-pc.ps1' 'spin-pc.ps1.neu' $script:job.worker; Move-Item -Force (Join-Path $D 'spin-pc.ps1.neu') $PSCommandPath
-    Log 'Neue Version geladen, starte neu.'; Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"" -WorkingDirectory $D; exit 0 }
+    $neu = $true; try { Fetch 'pc/spin-pc.ps1' 'spin-pc.ps1.neu' $script:job.worker } catch { $neu = $false }
+    if ($neu) { Move-Item -Force (Join-Path $D 'spin-pc.ps1.neu') $PSCommandPath
+      Log 'Neue Version geladen, starte neu.'; Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"" -WorkingDirectory $D; exit 0 }
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $D 'spin-pc.ps1.neu')   # GitHub not current yet (or the job names an older version): keep calculating with this one
+    if (-not $script:altGemeldet) { Log 'Neue Version auf GitHub noch nicht abrufbar, rechne mit dieser weiter.'; $script:altGemeldet = $true } }
   $bins = $script:job.bins
   foreach ($f in 'Ergebnis-einpacken.bat', 'Rechnen-starten.bat', 'LIESMICH.txt') {   # helper files follow the worker version
     try { Invoke-WebRequest -UseBasicParsing -Uri (Url "pc/$f") -OutFile (Join-Path $D $f) -TimeoutSec 60 } catch {} }
@@ -179,7 +186,7 @@ $MODELS = 'cev', 'x10', 'x50', 'jp'
 $fails = @{}; $nDone = 0; $todo = New-Object System.Collections.ArrayList; $keep = $null; $nextJob = Get-Date
 Log 'Start. Fenster offen lassen; schließen beendet die Rechnungen (beim nächsten Start geht es weiter).'
 while ($true) {
-  if (GGOffen) { AllesStoppen; Log 'GGPoker wurde geöffnet: alle Rechnungen beendet, Rechner aus.'; Read-Host 'Enter zum Beenden'; exit 1 }
+  if (GGOffen) { GGPause 'GGPoker wurde geöffnet: alle Rechnungen pausiert. Es geht von selbst weiter, sobald GG geschlossen ist.'; $nextJob = Get-Date; continue }
   if ((Get-Date) -ge $nextJob -and $running.Count -eq 0) {   # read the job again between batches
     try { Vorbereiten } catch { Log $_.Exception.Message; Start-Sleep 300; continue }
     $keep = New-Object 'System.Collections.Generic.HashSet[string]'; foreach ($s in $job.spots) { [void]$keep.Add([string]$s) }

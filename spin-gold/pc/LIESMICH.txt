@@ -10,8 +10,8 @@ Starten
   Schließen beendet alle Rechnungen; beim nächsten Start geht es da weiter, wo es aufgehört hat.
 
 GGPoker
-  Der Rechner läuft nie neben GGPoker. Ist der GG-Client offen, startet er nicht.
-  Wird GG geöffnet, beendet er sofort alle Rechnungen und sich selbst.
+  Der Rechner läuft nie neben GGPoker. Wird GG geöffnet, beendet er sofort alle Rechnungen und wartet.
+  Sobald GG wieder zu ist, rechnet er von selbst weiter. Dafür das Fenster einfach offen lassen.
 
 Ergebnis an Claude schicken
   Doppelklick auf Ergebnis-einpacken.bat. Auf dem Desktop liegt dann spin-ergebnis-pc-DATUM.zip.
