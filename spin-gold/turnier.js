@@ -47,6 +47,42 @@
   const lsGet = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } };
   const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
 
+  // ---------- Verschlüsseltes Paket (rye.bin) ----------
+  // Aufbau: "RYE1" + 12 Byte IV + AES-256-GCM(gzip(JSON)). Der Schlüssel steht nicht im Repo; er wird
+  // einmal pro Gerät eingefügt (oder per Link …#rye=SCHLÜSSEL) und bleibt nur auf dem Gerät.
+  const BUNDLE = "rye.bin", BUNDLE_V = "";
+  const b64u = t => { t = String(t || "").trim().replace(/-/g, "+").replace(/_/g, "/").replace(/[^A-Za-z0-9+/]/g, ""); while (t.length % 4) t += "="; return Uint8Array.from(atob(t), c => c.charCodeAt(0)); };
+  async function openBundle(keyText) {
+    const res = await fetch(BUNDLE + (BUNDLE_V ? "?v=" + BUNDLE_V : ""));
+    if (!res.ok) throw new Error("nobundle");
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (String.fromCharCode(...buf.slice(0, 4)) !== "RYE1") throw new Error("nobundle");
+    let raw; try { raw = b64u(keyText); } catch (e) { throw new Error("badkey"); }
+    if (raw.length !== 32) throw new Error("badkey");
+    const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["decrypt"]);
+    let plain; try { plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(4, 16) }, key, buf.slice(16)); } catch (e) { throw new Error("badkey"); }
+    const txt = await new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+    return normalize(JSON.parse(txt));
+  }
+  let bundleThere = null;
+  const checkBundle = () => bundleThere ?? (bundleThere = fetch(BUNDLE + (BUNDLE_V ? "?v=" + BUNDLE_V : ""), { method: "HEAD" }).then(r => r.ok).catch(() => false));
+  async function unlock(keyText, quiet) {
+    const msg = t => { if (!quiet) for (const id of ["ryeMsg", "ryeDataMsg"]) { const m = el(id); if (m) m.textContent = t; } };
+    msg("Entschlüssele …");
+    try {
+      const rs = await openBundle(keyText);
+      const byId = new Map((DATA || []).map(r => [r.id, r])); for (const r of rs) byId.set(r.id, r);
+      DATA = [...byId.values()]; index();
+      const ok = await dbSet(DATA);
+      lsSet("rye-key", String(keyText).trim()); lsSet("rye-bundle-v", BUNDLE_V || "1");
+      msg(`${rs.length} Ranges entschlüsselt${ok ? " und auf diesem Gerät gespeichert" : ""}.`);
+      render(); return true;
+    } catch (e) {
+      msg(e.message === "badkey" ? "Der Schlüssel passt nicht. Bitte genau so einfügen, wie ich ihn dir geschickt habe." : e.message === "nobundle" ? "Das Range-Paket ist noch nicht in der App." : "Entschlüsseln hat nicht geklappt: " + e.message);
+      return false;
+    }
+  }
+
   // ---------- Import ----------
   function normalize(doc) {
     const list = Array.isArray(doc) ? doc : doc && Array.isArray(doc.ranges) ? doc.ranges : null;
@@ -154,7 +190,8 @@
   <div class="drop" id="ryeDrop" hidden>
     <b id="ryeDropHead">Range-Datei laden</b>
     <span class="sub" id="ryeDropSub">Wähl <span class="mono">alle_ranges.json</span> aus deiner Range-Datenbank (oder die Einzeldateien für Turnier und Bounty). Die Ranges bleiben nur auf diesem Gerät gespeichert und werden nirgends hochgeladen.</span>
-    <div class="row-btns"><button class="btn primary" type="button" id="ryePick">Datei wählen</button></div>
+    <div class="row-btns" id="ryeKeyRow" hidden><label class="field rye-wide" for="ryeKey">Schlüssel<input id="ryeKey" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Schlüssel hier einfügen"></label><button class="btn primary" type="button" id="ryeUnlock">Entsperren</button></div>
+    <div class="row-btns"><button class="btn" type="button" id="ryePick">Datei wählen</button></div>
     <span class="sub" id="ryeMsg" aria-live="polite"></span>
   </div>
   <input type="file" id="ryeFile" multiple hidden>
@@ -207,6 +244,8 @@
   </div>`;
   (el("cashCharts") || el("chartGame")).after(root);
 
+  el("ryeUnlock").onclick = () => unlock(el("ryeKey").value);
+  el("ryeKey").addEventListener("keydown", e => { if (e.key === "Enter") unlock(el("ryeKey").value); });
   const pick = () => el("ryeFile").click();
   el("ryePick").onclick = pick; el("ryeAdd").onclick = pick;
   el("ryeFile").onchange = e => { const f = [...e.target.files]; e.target.value = ""; if (f.length) importFiles(f); };
@@ -218,7 +257,7 @@
   el("ryeClear").onclick = async () => {
     if (Date.now() - clearArmed > 4000) { clearArmed = Date.now(); el("ryeClear").textContent = "Wirklich löschen?"; return; }
     clearArmed = 0; el("ryeClear").textContent = "Vom Gerät löschen";
-    await dbSet(null); DATA = []; index(); el("ryeMsg").textContent = "Die Ranges sind von diesem Gerät gelöscht."; render();
+    await dbSet(null); try { localStorage.removeItem("rye-key"); localStorage.removeItem("rye-bundle-v"); } catch (e) {} DATA = []; index(); el("ryeMsg").textContent = "Die Ranges sind von diesem Gerät gelöscht."; render();
   };
   el("ryeHand").value = st.hand || "";
   el("ryeHand").addEventListener("input", e => { st.hand = e.target.value.trim(); save(); render(); });
@@ -263,6 +302,7 @@
     const has = DATA && DATA.length, vs = has ? viewersFor(mode) : [];
     el("ryeDrop").hidden = !!vs.length; el("ryeTool").hidden = !vs.length;
     if (!vs.length) {
+      checkBundle().then(b => { el("ryeKeyRow").hidden = !b; if (b && !has) { el("ryeDropHead").textContent = "Ranges entsperren"; el("ryeDropSub").textContent = "Füg den Schlüssel ein, den Claude dir im Chat geschickt hat. Die Ranges liegen verschlüsselt in der App und werden nur auf diesem Gerät entschlüsselt. Alternativ eine eigene Range-Datei wählen."; } });
       el("ryeDropHead").textContent = has ? `Keine ${MODES[mode].label}-Ranges in der geladenen Datei` : "Range-Datei laden";
       if (has) el("ryeDropSub").innerHTML = `Geladen sind: ${esc([...BYV.keys()].join(", "))}. Für ${MODES[mode].label} brauchst du ${esc(MODES[mode].viewers.map(x => x[0]).join(" oder "))}; am einfachsten <span class="mono">alle_ranges.json</span>.`;
       return;
@@ -387,6 +427,13 @@
     actionsFor: (r, hand) => { const i = parseHand(hand)[0]; return i == null ? [] : cellParts(r, i, null).map(p => ({ name: r.a[p.k].n, f: p.f })); },
     show: r => { cc.game = r.v === "Bounty Beast Ranges" ? "pko" : "mtt"; select(r); window.renderCashCharts(); },
   };
-  window.RYE.ready = dbGet().then(d => { DATA = Array.isArray(d) ? d : []; index(); if (cc.game === "mtt" || cc.game === "pko") render(); return DATA; });
+  window.RYE.ready = dbGet().then(async d => {
+    DATA = Array.isArray(d) ? d : []; index();
+    const m = location.hash.match(/[#&]rye=([A-Za-z0-9_-]{40,})/);
+    if (m) { try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {} await unlock(m[1], true); }
+    else { const k = lsGet("rye-key", null); if (k && lsGet("rye-bundle-v", null) !== (BUNDLE_V || "1")) await unlock(k, true); }
+    if (cc.game === "mtt" || cc.game === "pko") render();
+    return DATA;
+  });
   window.renderCashCharts();
 })();
