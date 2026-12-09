@@ -24,7 +24,7 @@
   const de = (v, d = 1) => Number(v).toFixed(d).replace(".", ",");
 
   // ---------- Farben (Material-Palette wie im Range Viewer) ----------
-  const MDL = { red: "#f44336", pink: "#e91e63", purple: "#9c27b0", "deep-purple": "#673ab7", indigo: "#3f51b5", blue: "#2196f3", "light-blue": "#03a9f4", cyan: "#00bcd4", teal: "#009688", green: "#4caf50", "light-green": "#8bc34a", lime: "#cddc39", yellow: "#ffeb3b", amber: "#ffc107", orange: "#ff9800", "deep-orange": "#ff5722", brown: "#795548", grey: "#9e9e9e", gray: "#9e9e9e", "blue-grey": "#607d8b", "blue-gray": "#607d8b", black: "#212121", white: "#fafafa" };
+  const MDL = { red: "#f44336", pink: "#e91e63", purple: "#9c27b0", "deep-purple": "#673ab7", indigo: "#3f51b5", blue: "#2196f3", "light-blue": "#03a9f4", cyan: "#00bcd4", teal: "#009688", green: "#4caf50", "light-green": "#8bc34a", lime: "#cddc39", yellow: "#ffeb3b", amber: "#ffc107", orange: "#ff9800", "deep-orange": "#ff5722", orangered: "#ff5722", brown: "#795548", grey: "#9e9e9e", gray: "#9e9e9e", "blue-grey": "#607d8b", "blue-gray": "#607d8b", black: "#212121", white: "#fafafa" };
   const SPARE = ["#4caf50", "#2196f3", "#ff9800", "#9c27b0", "#00bcd4", "#e91e63", "#cddc39", "#795548"];
   const hex2 = h => { h = h.replace("#", ""); if (h.length === 3) h = [...h].map(x => x + x).join(""); return [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16)); };
   const mix = (a, b, t) => "#" + hex2(a).map((v, i) => Math.round(v + (hex2(b)[i] - v) * t).toString(16).padStart(2, "0")).join("");
@@ -50,7 +50,7 @@
   // ---------- Verschlüsseltes Paket (rye.bin) ----------
   // Aufbau: "RYE1" + 12 Byte IV + AES-256-GCM(gzip(JSON)). Der Schlüssel steht nicht im Repo; er wird
   // einmal pro Gerät eingefügt (oder per Link …#rye=SCHLÜSSEL) und bleibt nur auf dem Gerät.
-  const BUNDLE = "rye.bin", BUNDLE_V = "";
+  const BUNDLE = "rye.bin", BUNDLE_V = "e429e5b7e8";
   const b64u = t => { t = String(t || "").trim().replace(/-/g, "+").replace(/_/g, "/").replace(/[^A-Za-z0-9+/]/g, ""); while (t.length % 4) t += "="; return Uint8Array.from(atob(t), c => c.charCodeAt(0)); };
   async function openBundle(keyText) {
     const res = await fetch(BUNDLE + (BUNDLE_V ? "?v=" + BUNDLE_V : ""));
