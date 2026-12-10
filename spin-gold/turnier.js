@@ -421,7 +421,24 @@
     if (q.size && sp.size) s += sp.size.replace(/\s/g, "") === q.size.replace(/\s/g, "") ? 0 : 3;
     return s;
   }
+  // Bounty: Hat Bounty Beast für einen Spot nur Grobes (ab 15 Strafpunkten), wird derselbe Spot als normales Turnier
+  // gesucht – die Logik ist gleich, Bounty-Ranges sind nur etwas weiter oder enger. Turnier-Treffer kosten dann nur 3 Punkte.
+  const MTT_FOR_PKO = 3, GROB = 15;
   function findSpots(all, q) {
+    const res = findSpotsRaw(all, q);
+    if (q.fmt !== "pko") return res;
+    const bestPko = res.find(x => x.r._sp && x.r._sp.src === "pko");
+    if (bestPko && bestPko.s < GROB) return res;
+    const mq = Object.assign({}, q, { fmt: "mtt", bp: null, bp2: null, cov: null, vb: null, v2st: null });
+    const best = new Map(res.map(x => [x.r, x]));
+    for (const x of findSpotsRaw(all, mq)) {
+      const y = Object.assign({}, x, { s: Math.round((x.s + MTT_FOR_PKO) * 10) / 10, viaMtt: true,
+        note: [x.note, "Bounty Beast hat hier nur grob passende Charts, deshalb die Turnier-Lösung (gleiche Logik; mit Bounty etwas weiter callen und jammen, siehe Bounty Power)."].filter(Boolean).join(" ") });
+      const prev = best.get(x.r); if (!prev || y.s < prev.s) best.set(x.r, y);
+    }
+    return [...best.values()].sort((a, b) => a.s - b.s);
+  }
+  function findSpotsRaw(all, q) {
     const plans = [{ lines: RELATED[q.line] || [q.line], pen: 0, q, note: null }];
     for (const f of FALLBACK[q.line] || []) {
       const fq = Object.assign({}, q, { line: f.line }, f.map ? f.map(q) : {});
@@ -667,7 +684,7 @@
   const QUAL = s => s < 1 ? ["g", "passt genau"] : s < 6 ? ["g", "passt"] : s < 15 ? ["y", "ähnlich"] : ["r", "nur grob ähnlich"];
   function hitNote(x, q) {
     const sp = x.r._sp || {}, bits = [...(sp.flags || [])];
-    if (cc.game === "pko" && x.r.v !== "Bounty Beast Ranges" && !(sp.bp === 0)) bits.push("Turnier-Chart (kein Bounty-Chart vorhanden)");
+    if (cc.game === "pko" && x.r.v !== "Bounty Beast Ranges" && !(sp.bp === 0) && !x.viaMtt) bits.push("Turnier-Chart (kein Bounty-Chart vorhanden)");
     if (cc.game === "mtt" && x.r.v === "6Max Hyper SNG" && !q.six) bits.push("6-max");
     const pn = v => POSNAME[v] || v, d = [];
     if (q.hero != null && sp.hero && !sp.hero.has(q.hero)) d.push(`Chart für ${[...sp.hero].map(pn).join("/")} statt ${pn(q.hero)}`);
