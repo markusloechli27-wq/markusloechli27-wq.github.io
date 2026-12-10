@@ -148,7 +148,7 @@
     const list = vrs.get(s.vr); let r = list.find(x => x.pos === s.pos); if (!r) { r = list[0]; s.pos = r.pos; }
     return { v, cats, vrs, list, r, s };
   }
-  function select(r) { st.src[cc.game] = r.v; st.sel[r.v] = { cat: r.cat, vr: r.vr, pos: r.pos }; st.focus = null; save(); render(); }
+  function select(r) { st.src[cc.game] = r.v; st.sel[r.v] = { cat: r.cat, vr: r.vr, pos: r.pos }; st.focus = null; st.layer = null; save(); render(); }
 
   // ---------- Hand-Eingabe ----------
   function parseHand(t) {
@@ -374,46 +374,89 @@
     return sp.line ? sp : null;
   }
 
-  // Suche: q = {fmt: "mtt"|"pko"|"hyper", line, hero, v1, v2, st, vst, bp, bp2, six}
+  // Suche: q = {fmt: "mtt"|"pko", six, line, hero, v1, v2, st, vst, bp, bp2, v2st, vb, cov, facing}
+  // Jede Vorlinie bekommt einen Chart: genau passende zuerst, sonst der nächstliegende (andere Position, andere
+  // Stacktiefe, verwandte Vorlinie) – mit Strafpunkten und einer Notiz, worin er abweicht.
   const RELATED = { vs_open: ["vs_open", "rejam"], rejam: ["rejam", "vs_open"] };
-  const inSet = (s, x) => !s || x == null || s.has(x);
+  const FALLBACK = {
+    vs_3bet: [{ line: "rfi", pen: 3, drop: ["v1", "v2"], note: "Kein eigener 3-Bet-Chart: Dein Open-Chart (gleiche Position und Stacktiefe) enthält die Antwort auf eine 3-Bet – die Aktionen mit „3bet“, „3B“ oder „4bet“." }],
+    vs_squeeze: [{ line: "rfi", pen: 6, drop: ["v1", "v2"], note: "Kein Squeeze-Chart für diese Stacktiefe: Dein Open-Chart zeigt, welche Hände gegen Druck weitergehen." }],
+    call_rejam: [{ line: "rfi", pen: 4, drop: ["v1", "v2"], note: "Kein Calling-Rejams-Chart für diese Positionen: Dein Open-Chart enthält „call vs all in“." }],
+    vs_jam: [{ line: "vs_jam", pen: 2, src: "pko", nonko: true, note: "Vergleichs-Chart ohne Bounty („compare non KO“) aus Bounty Beast: Calls gegen einen Shortstack-Jam, 40-BB-Stack, BB deckt." },
+             { line: "call_rejam", pen: 10, drop: ["v2"], note: "Nächstliegend: Calling-Rejams-Chart (Call gegen einen All-in nach eigenem Open)." }],
+    open_call_jam: [{ line: "call_rejam", pen: 8, map: q => ({ v1: q.v2 }), note: "Kein Chart mit Overcall: Calling-Rejams-Chart gegen den Jammer; mit Overcaller dazwischen enger callen." }],
+    bb_vs_limp: [{ line: "hu", pen: 10, map: q => ({ facing: "limp" }), note: "Heads-up-Chart BB gegen Limp als Annäherung." }],
+  };
+  const posGap = (set, x) => { if (!set || x == null) return 0; let b = 99; for (const y of set) { let d = Math.abs(y - x); if ((y < 0) !== (x < 0)) d += 2; if (d < b) b = d; } return b; };
   const gap = (iv, x) => !iv || x == null ? 0 : x < iv[0] ? iv[0] - x : x > iv[1] ? x - iv[1] : 0;
-  function findSpots(all, q) {
-    const lines = RELATED[q.line] || [q.line];
-    const out = [];
-    for (const r of all) {
-      const sp = r._sp; if (!sp || !lines.includes(sp.line)) continue;
-      if (sp.icm && !q.icm) continue;
-      if (!inSet(sp.hero, q.hero) || (sp.line !== "cold_3bet" && !inSet(sp.v1, q.v1))) continue;
-      if (sp.line === "cold_3bet") { const u = new Set([...(sp.v1 || []), ...(sp.v2 || [])]); if (u.size && [q.v1, q.v2].some(x => x != null && !u.has(x))) continue; }
-      else if (sp.v2 && q.v2 != null && !sp.v2.has(q.v2)) continue;
-      let s = 0;
-      // Quelle passend zum Format
-      const want = q.fmt === "pko" ? "pko" : q.six ? "hyper" : "mtt";
-      if (sp.src !== want) {
-        // Bounty-Spots dürfen auf normale Turnier-Charts zurückfallen, normale Turniere nie auf Bounty-Charts
-        if (want === "pko" && sp.src === "mtt") s += 12; else if (want === "hyper" && sp.src === "mtt") s += 25; else continue;
-      }
-      if (sp.line !== q.line) s += 4;
-      if (!sp.hero) s += 3; if (q.v1 != null && !sp.v1) s += 3;
-      if (sp.line === "hu" && q.facing && sp.facing !== q.facing) s += 30;
-      if (q.st != null) s += sp.st ? gap(sp.st, q.st) * 1.2 + Math.min(2, (sp.st[1] - sp.st[0]) / 40) : 2; // genaue Stacktiefe bevorzugen
-      if (q.vst != null) s += sp.vst ? gap(sp.vst, q.vst) * 1.2 : 1;
-      if (sp.behind && q.behind != null && !sp.behind.has(q.behind)) s += 3;
-      if (q.fmt === "pko") {
-        if (sp.bp != null && q.bp != null) s += Math.abs(sp.bp - q.bp) * 4; else if (sp.bp != null && sp.bp > 0 && q.bp == null) s += 2;
-        if (sp.bp === 0) s += 6; // „compare non KO“ nur als Vergleich
-        if (sp.bp2 != null && q.bp2 != null) s += Math.abs(sp.bp2 - q.bp2) * 4;
-        if (sp.cov && q.cov && sp.cov !== q.cov && !(sp.cov === "bb_covers")) s += 8;
-        if (sp.v2st && q.v2st != null) s += gap(sp.v2st, q.v2st) * 1.2;
-        if (sp.vbounty != null && q.vb != null) s += Math.abs(sp.vbounty - q.vb) * 4;
-      }
-      for (const f of sp.flags) if (/Einsteiger|Fisch|ICMIZER|nur 3-Bet|ohne Bounty|5-Bet/.test(f)) s += f === "ICMIZER" ? 1 : 5;
-      if (q.size && sp.size) s += sp.size.replace(/\s/g, "") === q.size.replace(/\s/g, "") ? 0 : 3;
-      out.push({ r, s: Math.round(s * 10) / 10 });
+  function scoreSpot(sp, q, pen, opt) {
+    const want = q.fmt === "pko" ? "pko" : q.six ? "hyper" : "mtt";
+    let s = pen || 0;
+    if (sp.src !== want) {
+      if (want === "pko" && sp.src === "mtt") s += 12;
+      else if (want === "hyper" && sp.src === "mtt") s += 25;
+      else if (want === "mtt" && sp.src === "hyper") s += 30;
+      else if (opt && opt.nonko && sp.src === "pko" && sp.bp === 0) s += 0;
+      else return null;
+    } else if (opt && opt.nonko) return null;
+    if (sp.icm && !q.icm) return null;
+    if (sp.line === "hu" && q.facing && sp.facing !== q.facing) s += 30;
+    // Positionen: genaue Treffer 0, sonst Abstand in Sitzen (Blinds gegen Nicht-Blinds zählen extra)
+    s += posGap(sp.hero, q.hero) * 6;
+    if (sp.line === "cold_3bet") { const u = new Set([...(sp.v1 || []), ...(sp.v2 || [])]); s += (posGap(u.size ? u : null, q.v1) + posGap(u.size ? u : null, q.v2)) * 2.5; }
+    else s += posGap(sp.v1, q.v1) * 2.5 + posGap(sp.v2, q.v2) * 2.5;
+    if (!sp.hero && q.hero != null) s += 3; if (q.v1 != null && !sp.v1) s += 3;
+    if (q.st != null) s += sp.st ? gap(sp.st, q.st) * 1.2 + Math.min(2, (sp.st[1] - sp.st[0]) / 40) : 2;
+    if (q.vst != null) s += sp.vst ? gap(sp.vst, q.vst) * 1.2 : 1;
+    if (sp.behind && q.behind != null && !sp.behind.has(q.behind)) s += 3;
+    if (q.fmt === "pko") {
+      if (sp.bp != null && q.bp != null) s += Math.abs(sp.bp - q.bp) * 4; else if (sp.bp != null && sp.bp > 0 && q.bp == null) s += 2;
+      if (sp.bp === 0) s += 6; // „compare non KO“ nur als Vergleich
+      if (sp.bp2 != null && q.bp2 != null) s += Math.abs(sp.bp2 - q.bp2) * 4;
+      if (sp.cov && q.cov && sp.cov !== q.cov && sp.cov !== "bb_covers") s += 8;
+      if (sp.v2st && q.v2st != null) s += gap(sp.v2st, q.v2st) * 1.2;
+      if (sp.vbounty != null && q.vb != null) s += Math.abs(sp.vbounty - q.vb) * 4;
     }
-    out.sort((a, b) => a.s - b.s);
-    return out;
+    for (const f of sp.flags) if (/Einsteiger|Fisch|ICMIZER|nur 3-Bet|ohne Bounty|5-Bet/.test(f)) s += f === "ICMIZER" ? 1 : 5;
+    if (q.size && sp.size) s += sp.size.replace(/\s/g, "") === q.size.replace(/\s/g, "") ? 0 : 3;
+    return s;
+  }
+  function findSpots(all, q) {
+    const plans = [{ lines: RELATED[q.line] || [q.line], pen: 0, q, note: null }];
+    for (const f of FALLBACK[q.line] || []) {
+      const fq = Object.assign({}, q, { line: f.line }, f.map ? f.map(q) : {});
+      for (const k of f.drop || []) fq[k] = null;
+      plans.push({ lines: [f.line], pen: f.pen, q: fq, note: f.note, opt: f });
+    }
+    const best = new Map();
+    for (const pl of plans) for (const r of all) {
+      const sp = r._sp; if (!sp || !pl.lines.includes(sp.line)) continue;
+      let s = scoreSpot(sp, pl.q, pl.pen + (sp.line !== pl.q.line && pl.pen === 0 ? 4 : 0), pl.opt);
+      if (s == null) continue;
+      s = Math.round(s * 10) / 10;
+      const prev = best.get(r);
+      if (!prev || s < prev.s) best.set(r, { r, s, note: pl.note, layerSt: layerStack(sp, pl.q) });
+    }
+    return [...best.values()].sort((a, b) => a.s - b.s);
+  }
+  // Welche Stacktiefe für Stufen-Aktionen („30bb“, „Rejam 15-20bb“, „Jam < 25bb“) gilt
+  function layerStack(sp, q) {
+    const vals = [q.st, q.vst].filter(x => x != null);
+    if (!vals.length) return null;
+    return sp && (sp.line === "call_rejam" || sp.line === "vs_jam") && q.vst != null ? Math.min(q.vst, q.st ?? 999) : Math.min(...vals);
+  }
+  // Gilt eine Aktion bei Stack S? true/false, null = keine Stack-Stufe
+  function layerApplies(name, S) {
+    if (S == null) return null;
+    const n = String(name).trim();
+    if (/\bto\s*\d+(\.\d+)?\s*bb/i.test(n)) return null;                 // Größenangabe („4bet to 13bb“)
+    if (/\/\s*jam\s*<\s*\d+/i.test(n) || /<\s*\d+\s*bb\b.*\+|\+.*<\s*\d+/i.test(n)) return null; // zusammengesetzt („3B Call / Jam < 30bb“)
+    let m = n.match(/^(?:rejam|push|jam|call|defend)?\s*<\s*(\d+)\s*bbs?$/i); if (m) return S < +m[1];
+    m = n.match(/^(?:rejam|push|jam|call)?\s*(\d+)\s*[-=]\s*(\d+)\s*bbs?$/i); if (m) return S <= +m[2];
+    m = n.match(/^(\d+)\s*bbs?$/i); if (m) return S <= +m[1];
+    m = n.match(/\s(\d+)\s*-\s*(\d+)\s*bbs?$/i); if (m) return S >= +m[1] && S <= +m[2];
+    m = n.match(/^jam\s*<\s*(\d+)\s*bb/i); if (m) return S < +m[1];
+    return null;
   }
   // ==SPOTS-END==
 
@@ -448,6 +491,15 @@
     #ryeCharts .rye-q.g { background: var(--ok-soft, #d8efe1); color: var(--ok, #1d7a47); }
     #ryeCharts .rye-q.y { background: var(--warn-soft, #f7e3cf); color: var(--warn, #a0520f); }
     #ryeCharts .rye-q.r { background: var(--bad-soft, #f6dad7); color: var(--bad, #b3261e); }
+    #ryeCharts .rye-leg button.rye-off { opacity: .4; text-decoration: line-through; }
+    #ryeCharts .rye-tab { border-collapse: collapse; font-size: 12px; width: 100%; }
+    #ryeCharts .rye-tab th { font-weight: 600; color: var(--muted); padding: 3px 4px; text-align: left; white-space: nowrap; }
+    #ryeCharts .rye-tab td { padding: 2px; }
+    #ryeCharts .rye-tab td button { all: unset; cursor: pointer; display: block; padding: 3px 5px; border-radius: 6px; font-size: 11.5px; line-height: 1.25; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #ryeCharts .rye-tab td button.g { background: var(--ok-soft, #d8efe1); color: var(--ok, #1d7a47); }
+    #ryeCharts .rye-tab td button.y { background: var(--warn-soft, #f7e3cf); color: var(--warn, #a0520f); }
+    #ryeCharts .rye-tab td button.r { background: var(--bad-soft, #f6dad7); color: var(--bad, #b3261e); }
+    #ryeCharts .rye-tabwrap { overflow-x: auto; }
     #ryeCharts .rye-mixed { font-family: var(--font-mono); font-size: 12.5px; color: var(--muted); }
     #ryeCharts .rye-nots { display: grid; gap: 10px; font-size: 13.5px; }
     #ryeCharts .rye-nots > div { display: grid; gap: 2px; min-width: 0; }
@@ -483,7 +535,7 @@
             <label class="field" for="ryFVb" id="ryFVbW">Bounty Opener (× Start)<input id="ryFVb" type="number" inputmode="decimal" min="0" step="any"></label>
             <label class="field" for="ryFCov" id="ryFCovW">Deckung<select id="ryFCov"><option value="">egal</option><option value="covered">Ich bin gedeckt</option><option value="covering">Ich decke</option></select></label>
           </div>
-          <div class="row-btns"><button class="btn primary" type="button" id="ryFGo">Chart finden</button></div>
+          <div class="row-btns"><button class="btn primary" type="button" id="ryFGo">Chart finden</button><button class="btn" type="button" id="ryFAll">Alle Wege dieser Vorlinie</button></div>
           <div class="rye-res" id="ryFOut" aria-live="polite"></div>
         </details>
         <div class="row" id="ryeSrcRow"><h3>Quelle</h3><div class="seg" id="ryeSrc" role="group"></div></div>
@@ -494,6 +546,7 @@
       </div>
       <div class="board">
         <div class="board-head"><div class="board-title" id="ryeTitle"></div><span class="badge" id="ryeBadge"></span></div>
+        <p class="hint" id="ryeLayer" hidden></p>
         <div class="cgrid" id="ryeGrid" aria-label="Range-Matrix Turnier"></div>
         <div class="clegend rye-leg" id="ryeLegend"></div>
       </div>
@@ -606,18 +659,75 @@
     const q = findQuery(), res = findSpots(DATA || [], q).slice(0, 4), out = el("ryFOut");
     if (!res.length) { out.innerHTML = `<p class="hint">Für diese Vorlinie gibt es keinen Chart in deiner Range-Datenbank.${NOCHART[q.line] ? " " + esc(NOCHART[q.line]) : ""}</p>`; return; }
     const qual = s => s < 1 ? ["g", "passt genau"] : s < 6 ? ["g", "passt"] : s < 15 ? ["y", "ähnlich"] : ["r", "nur grob ähnlich"];
-    out.innerHTML = res.map((x, i) => { const [c, t] = qual(x.s); const other = (cc.game === "pko" && x.r.v !== "Bounty Beast Ranges") ? " · Turnier-Chart (kein Bounty-Chart vorhanden)" : (cc.game === "mtt" && x.r.v === "6Max Hyper SNG" && !q.six) ? " · 6-max" : "";
-      return `<button type="button" class="btn" data-f="${i}"><span class="rye-q ${c}">${t}</span>${esc(x.r.cat)} · ${esc(x.r.vr)} · ${esc(x.r.pos)}<small>${esc((x.r._sp?.flags || []).join(", "))}${other}</small></button>`; }).join("");
-    out.querySelectorAll("[data-f]").forEach(b => b.onclick = () => showRange(res[+b.dataset.f].r));
-    showRange(res[0].r);
+    out.innerHTML = res.map((x, i) => { const [c, t] = qual(x.s);
+      return `<button type="button" class="btn" data-f="${i}"><span class="rye-q ${c}">${t}</span>${esc(x.r.cat)} · ${esc(x.r.vr)} · ${esc(x.r.pos)}<small>${esc(hitNote(x, q))}</small></button>`; }).join("");
+    out.querySelectorAll("[data-f]").forEach(b => b.onclick = () => showHit(res[+b.dataset.f], q));
+    showHit(res[0], q);
   }
-  function showRange(r) {
+  const QUAL = s => s < 1 ? ["g", "passt genau"] : s < 6 ? ["g", "passt"] : s < 15 ? ["y", "ähnlich"] : ["r", "nur grob ähnlich"];
+  function hitNote(x, q) {
+    const sp = x.r._sp || {}, bits = [...(sp.flags || [])];
+    if (cc.game === "pko" && x.r.v !== "Bounty Beast Ranges" && !(sp.bp === 0)) bits.push("Turnier-Chart (kein Bounty-Chart vorhanden)");
+    if (cc.game === "mtt" && x.r.v === "6Max Hyper SNG" && !q.six) bits.push("6-max");
+    const pn = v => POSNAME[v] || v, d = [];
+    if (q.hero != null && sp.hero && !sp.hero.has(q.hero)) d.push(`Chart für ${[...sp.hero].map(pn).join("/")} statt ${pn(q.hero)}`);
+    if (q.v1 != null && sp.v1 && !sp.v1.has(q.v1) && sp.line !== "cold_3bet") d.push(`Gegner ${[...sp.v1].map(pn).join("/")} statt ${pn(q.v1)}`);
+    if (q.st != null && sp.st && (q.st < sp.st[0] || q.st > sp.st[1])) d.push(`Stack ${sp.st[0] === sp.st[1] ? sp.st[0] : sp.st[0] + "–" + (sp.st[1] >= 200 ? "+" : sp.st[1])} BB statt ${q.st}`);
+    if (x.note) d.push(x.note);
+    return [...bits, ...d].join(" · ");
+  }
+  function showHit(x, q) { showRange(x.r, { id: x.r.id, S: x.layerSt, note: hitNote(x, q) }); }
+  function showRange(r, layer) {
+    st.layer = layer || null;
     const mode = r.v === "Bounty Beast Ranges" ? "pko" : "mtt";
     st.src[mode] = r.v; st.sel[r.v] = { cat: r.cat, vr: r.vr, pos: r.pos }; st.focus = null; save();
+    const keepLayer = st.layer;
     if (cc.game !== mode) { renderFind.keep = true; cc.game = mode; window.renderCashCharts(); } else render();
+    if (keepLayer && !st.layer) { st.layer = keepLayer; render(); }
     el("ryeTitle")?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
   }
   el("ryFGo").onclick = runFind;
+  // Übersicht: jeder Weg der gewählten Vorlinie mit seinem Chart
+  function renderAll() {
+    const base = findQuery(), line = base.line, six = base.six;
+    const ORDER = six ? [3, 2, 1, 0, -1, -2] : [6, 5, 4, 3, 2, 1, 0, -1, -2], pn = v => POSNAME[v] || v;
+    const after = a => ORDER.slice(ORDER.indexOf(a) + 1), before = a => ORDER.slice(0, ORDER.indexOf(a));
+    const STK = [10, 15, 20, 25, 30, 40, 60, 100];
+    let rows = [], cols = [], mk;
+    if (line === "rfi" || line === "vs_squeeze") { rows = STK.map(x => [x, x + " BB"]); cols = ORDER.filter(h => line === "rfi" ? h !== -2 : h >= 0).map(h => [h, pn(h)]); mk = (rw, cl) => ({ st: rw, hero: cl }); }
+    else if (line === "hu") { rows = STK.map(x => [x, x + " BB"]); cols = [["first", "SB"], ["raise", "BB vs Raise"], ["limp", "BB vs Limp"]]; mk = (rw, cl) => ({ st: rw, hero: cl === "first" ? -1 : -2, facing: cl }); }
+    else if (line === "bb_vs_limp") { rows = STK.map(x => [x, x + " BB"]); cols = [[-2, "BB"]]; mk = (rw) => ({ st: rw, hero: -2 }); }
+    else if (line === "two_allin") { rows = [[15, "2. Jammer 15 BB"], [30, "2. Jammer 30 BB"]]; cols = [0.5, 1, 2].map(b => [b, "BPWR 1. " + b]); mk = (rw, cl) => ({ v2st: rw, bp: cl }); }
+    else if (["open_call", "cold_3bet", "open_call_jam"].includes(line)) {
+      const pairs = []; if (line === "open_call_jam") { for (const h of ORDER) for (const a of after(h)) for (const b of after(a)) pairs.push([h, a, b]); }
+      else for (const a of ORDER) for (const b of after(a)) pairs.push([a, b]);
+      if (line === "open_call_jam") { const hs = [...new Set(pairs.map(p => p[0]))]; cols = hs.map(h => [h, pn(h)]); const vp = [...new Set(pairs.map(p => p[1] + "|" + p[2]))]; rows = vp.map(k => { const [a, b] = k.split("|").map(Number); return [[a, b], `${pn(a)} Overcall, ${pn(b)} Jam`]; }); mk = (rw, cl) => (ORDER.indexOf(cl) < ORDER.indexOf(rw[0]) ? { hero: cl, v1: rw[0], v2: rw[1] } : null); }
+      else { rows = pairs.map(([a, b]) => [[a, b], `${pn(a)} ${line === "open_call" ? "open, " + pn(b) + " call" : "open, " + pn(b) + " 3-Bet"}`]); cols = ORDER.map(h => [h, pn(h)]); mk = (rw, cl) => (ORDER.indexOf(cl) > ORDER.indexOf(rw[1]) ? { hero: cl, v1: rw[0], v2: rw[1] } : null); }
+    } else {
+      const vsAfter = ["vs_3bet", "call_rejam"].includes(line);
+      rows = ORDER.filter(h => vsAfter ? h !== -2 : h !== ORDER[0]).map(h => [h, pn(h)]); cols = ORDER.map(v => [v, pn(v)]);
+      mk = (rw, cl) => ((vsAfter ? after(rw) : before(rw)).includes(cl) ? { hero: rw, v1: cl } : null);
+    }
+    const colHead = { rfi: "Position", vs_squeeze: "Position (Opener)", hu: "", bb_vs_limp: "", two_allin: "", open_call: "Ich", cold_3bet: "Ich", open_call_jam: "Ich (Opener)" }[line] ?? (["vs_3bet", "call_rejam"].includes(line) ? "Gegner nach mir" : "Gegner vor mir");
+    const cells = [];
+    let html = `<p class="hint"><b>${esc(SPOT_LINES[line])}</b>${base.st != null && !["rfi", "vs_squeeze", "hu", "bb_vs_limp"].includes(line) ? ` · ${base.st} BB` : ""}. Jeder Weg bekommt den Chart, der am genauesten passt; Farbe = wie genau. Antippen zeigt den Chart.</p><div class="rye-tabwrap"><table class="rye-tab"><thead><tr><th>${esc(colHead)}</th>${cols.map(c => `<th>${esc(c[1])}</th>`).join("")}</tr></thead><tbody>`;
+    for (const rw of rows) {
+      html += `<tr><th>${esc(rw[1])}</th>`;
+      for (const cl of cols) {
+        const part = mk(rw[0], cl[0]);
+        if (!part) { html += "<td></td>"; continue; }
+        const q = Object.assign({}, base, part), res = findSpots(DATA || [], q)[0];
+        if (!res) { html += `<td><button class="r" disabled>–</button></td>`; continue; }
+        const [c] = QUAL(res.s), k = cells.push({ x: res, q }) - 1;
+        html += `<td><button type="button" class="${c}" data-c="${k}" title="${esc(res.r.cat + " · " + res.r.vr + " · " + res.r.pos + (hitNote(res, q) ? " – " + hitNote(res, q) : ""))}">${esc(res.r.pos.length > 4 && !/^(vs|BB|SB|BU|CO|HJ|MP|UTG)/i.test(res.r.pos) ? res.r.vr : res.r.pos)}</button></td>`;
+      }
+      html += "</tr>";
+    }
+    html += `</tbody></table></div><p class="hint"><span class="rye-q g">grün</span> passt genau/passt · <span class="rye-q y">orange</span> ähnlich · <span class="rye-q r">rot</span> nur grob ähnlich (anderer Spot oder andere Stacktiefe als Notlösung).</p>`;
+    const out = el("ryFOut"); out.innerHTML = html;
+    out.querySelectorAll("[data-c]").forEach(b => b.onclick = () => showHit(cells[+b.dataset.c].x, cells[+b.dataset.c].q));
+  }
+  el("ryFAll").onclick = renderAll;
 
   const segBtns = (box, opts, cur, onPick) => {
     box.innerHTML = opts.map(([v, l], i) => `<button type="button" class="btn" data-i="${i}" aria-pressed="${v === cur}">${esc(l)}</button>`).join("");
@@ -633,9 +743,10 @@
     box.querySelectorAll("[data-h]").forEach(b => b.onclick = () => { st.q = ""; el("ryeQ").value = ""; box.replaceChildren(); select(hits[+b.dataset.h]); });
   }
 
-  function cellParts(r, i, focus) {
+  const layerOff = r => { const L = st.layer && st.layer.id === r.id ? st.layer.S : null; return new Set(L == null ? [] : r.a.map((a, k) => layerApplies(a.n, L) === false ? k : -1).filter(k => k >= 0)); };
+  function cellParts(r, i, focus, off) {
     const parts = [];
-    r.a.forEach((a, k) => { const f = a.h[HANDS[i]]; if (f > 0 && (focus == null || focus === k)) parts.push({ k, f, col: colorOf(a.c, k) }); });
+    r.a.forEach((a, k) => { const f = a.h[HANDS[i]]; if (f > 0 && (focus == null || focus === k) && !(off && off.has(k))) parts.push({ k, f, col: colorOf(a.c, k) }); });
     const sum = parts.reduce((t, p) => t + p.f, 0); if (sum > 1) parts.forEach(p => p.f /= sum);
     return parts;
   }
@@ -664,7 +775,7 @@
     const cur = current(mode), { r, s } = cur;
     el("ryeSrcRow").hidden = vs.length < 2;
     segBtns(el("ryeSrc"), vs, cur.v, v => { st.src[mode] = v; st.focus = null; save(); render(); });
-    segBtns(el("ryeCat"), [...cur.cats.keys()].map(k => [k, k]), s.cat, v => { s.cat = v; s.vr = s.pos = null; st.focus = null; save(); render(); });
+    segBtns(el("ryeCat"), [...cur.cats.keys()].map(k => [k, k]), s.cat, v => { s.cat = v; s.vr = s.pos = null; st.focus = null; st.layer = null; save(); render(); });
     const vrs = [...cur.vrs.keys()];
     el("ryeVarRow").hidden = vrs.length < 2;
     if (vrs.length > 1) {
@@ -677,15 +788,15 @@
     }
     el("ryePosRow").hidden = cur.list.length < 2;
     el("ryePosLab").textContent = cur.list.some(x => /bpwr|non ko|stakes|vs /i.test(x.pos)) ? "Filter" : "Position";
-    segBtns(el("ryePos"), cur.list.map(x => [x.pos, x.pos]), s.pos, v => { s.pos = v; st.focus = null; save(); render(); });
+    segBtns(el("ryePos"), cur.list.map(x => [x.pos, x.pos]), s.pos, v => { s.pos = v; st.focus = null; st.layer = null; save(); render(); });
 
     el("ryeTitle").textContent = `${r.cat} · ${r.vr}${r.pos && r.pos !== "—" ? " · " + r.pos : ""}`;
     el("ryeBadge").textContent = cur.v === "Bounty Beast Ranges" ? "Bounty Beast" : cur.v === "6Max Hyper SNG" ? "Hyper SNG" : "Masterclass";
-    const hi = new Set(parseHand(st.hand));
+    const hi = new Set(parseHand(st.hand)), off = layerOff(r);
     const g = el("ryeGrid"); g.replaceChildren();
     for (let i = 0; i < 169; i++) {
       const d = document.createElement("div"); d.className = "mcell"; d.textContent = HANDS[i];
-      const parts = cellParts(r, i, st.focus);
+      const parts = cellParts(r, i, st.focus, off);
       if (st.focus != null && !parts.length) d.classList.add("out");
       paint(d, parts);
       if (hi.has(i)) d.classList.add("hero");
@@ -693,8 +804,13 @@
     }
     el("ryeLegend").innerHTML = r.a.map((a, k) => {
       const c = actionCombos(a), shown = a.k != null ? a.k : Math.round(c);
-      return `<button type="button" data-k="${k}" aria-pressed="${st.focus === k}" title="Nur diese Aktion zeigen"><i style="background:${colorOf(a.c, k)}"></i>${esc(a.n)} <small>${de(shown, 0)} Combos · ${de(shown / 13.26)} %</small></button>`;
+      return `<button type="button" data-k="${k}" aria-pressed="${st.focus === k}" title="${off.has(k) ? "Gilt bei deinem Stack nicht" : "Nur diese Aktion zeigen"}"${off.has(k) ? ' class="rye-off"' : ""}><i style="background:${colorOf(a.c, k)}"></i>${esc(a.n)} <small>${de(shown, 0)} Combos · ${de(shown / 13.26)} %</small></button>`;
     }).join("") + `<span><i style="background:var(--cell)"></i>Fold</span>`;
+    const lay = st.layer && st.layer.id === r.id ? st.layer : null;
+    const layTxt = lay ? (() => { const on = r.a.filter(a => layerApplies(a.n, lay.S) === true).map(a => a.n), offN = r.a.filter((a, k) => off.has(k)).map(a => a.n);
+      return (on.length || offN.length ? `<b>Bei ${de(lay.S, 0)} BB</b> gelten: ${esc(on.join(", ") || "–")}${offN.length ? ` · ausgeblendet: ${esc(offN.join(", "))}` : ""}. ` : "") + (lay.note ? esc(lay.note) + " " : "") + `<button type="button" class="linkbtn" id="ryeLayClr">${offN.length ? "Alle Stufen zeigen" : "Hinweis ausblenden"}</button>`; })() : "";
+    el("ryeLayer").innerHTML = layTxt; el("ryeLayer").hidden = !layTxt;
+    if (lay) el("ryeLayClr").onclick = () => { st.layer = null; render(); };
     el("ryeLegend").querySelectorAll("[data-k]").forEach(b => b.onclick = () => { const k = +b.dataset.k; st.focus = st.focus === k ? null : k; render(); });
 
     const played = Math.min(100, r.pct);
@@ -703,7 +819,7 @@
     let note = r.notes ? esc(r.notes) : "";
     if (hi.size) {
       const lines = [...hi].map(i => {
-        const parts = cellParts(r, i, null), rest = 1 - parts.reduce((t, p) => t + p.f, 0);
+        const parts = cellParts(r, i, null, off), rest = 1 - parts.reduce((t, p) => t + p.f, 0);
         const txt = parts.map(p => `${esc(r.a[p.k].n)} ${de(p.f * 100, 0)} %`).concat(rest > .001 ? [`Fold ${de(rest * 100, 0)} %`] : []).join(", ");
         return `<b>${HANDS[i]}:</b> ${txt}.`;
       });
