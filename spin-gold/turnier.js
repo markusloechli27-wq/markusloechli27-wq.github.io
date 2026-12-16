@@ -421,19 +421,20 @@
     if (q.size && sp.size) s += sp.size.replace(/\s/g, "") === q.size.replace(/\s/g, "") ? 0 : 3;
     return s;
   }
-  // Bounty: Hat Bounty Beast für einen Spot nur Grobes (ab 15 Strafpunkten), wird derselbe Spot als normales Turnier
-  // gesucht – die Logik ist gleich, Bounty-Ranges sind nur etwas weiter oder enger. Turnier-Treffer kosten dann nur 3 Punkte.
-  const MTT_FOR_PKO = 3, GROB = 15;
+  // Bounty: Passt kein Bounty-Beast-Chart wirklich (ab 6 Strafpunkten = „ähnlich“ oder „grob“), wird derselbe Spot als
+  // normales Turnier gesucht – die Logik ist gleich, Bounty-Ranges sind nur etwas weiter oder enger. Turnier-Treffer kosten
+  // dann nur 3 Punkte und gewinnen, wenn sie genauer passen als der beste Bounty-Chart.
+  const MTT_FOR_PKO = 3, PKO_OK = 6;
   function findSpots(all, q) {
     const res = findSpotsRaw(all, q);
     if (q.fmt !== "pko") return res;
     const bestPko = res.find(x => x.r._sp && x.r._sp.src === "pko");
-    if (bestPko && bestPko.s < GROB) return res;
+    if (bestPko && bestPko.s < PKO_OK) return res;
     const mq = Object.assign({}, q, { fmt: "mtt", bp: null, bp2: null, cov: null, vb: null, v2st: null });
     const best = new Map(res.map(x => [x.r, x]));
     for (const x of findSpotsRaw(all, mq)) {
       const y = Object.assign({}, x, { s: Math.round((x.s + MTT_FOR_PKO) * 10) / 10, viaMtt: true,
-        note: [x.note, "Bounty Beast hat hier nur grob passende Charts, deshalb die Turnier-Lösung (gleiche Logik; mit Bounty etwas weiter callen und jammen, siehe Bounty Power)."].filter(Boolean).join(" ") });
+        note: [x.note, "Bounty Beast hat für diesen Spot keinen genau passenden Chart, deshalb die Turnier-Lösung (gleiche Logik; mit Bounty etwas weiter callen und jammen, siehe Bounty Power)."].filter(Boolean).join(" ") });
       const prev = best.get(x.r); if (!prev || y.s < prev.s) best.set(x.r, y);
     }
     return [...best.values()].sort((a, b) => a.s - b.s);
