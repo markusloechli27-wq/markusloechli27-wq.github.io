@@ -570,8 +570,17 @@
     const dead = 2.5 - posted(q.hero) - posted(over ? q.v2 : q.v1), call = Math.max(0, eff - own), pot = eff + own + dead + (over ? own : 0);
     return { e: equityVs(i, w), base: call / (pot + call), need: call / (pot + call + bp * eff * (q.bf || .25)) + rp };
   }
+  // Lohnt sich ein Rejam unter ICM-Druck? Open- und Call-Range des Öffners kommen aus seinen Charts
+  function rejamOk(all, q, i) {
+    const eff = Math.min(q.st ?? 999, q.vst ?? q.st ?? 999), take = (line, o, want) => { const x = findSpots(all, Object.assign({ fmt: "mtt", line, st: eff }, o))[0], w = new Float64Array(169); if (!x) return null; for (const a of x.r.a) { if (layerApplies(a.n, x.layerSt) === false) continue; const s = stepOf(a.n, line, x.r._sp, x.layerSt, {}); if (want(s)) for (const k in a.h) w[HIDX[k]] = Math.min(1, w[HIDX[k]] + a.h[k]); } return w; };
+    const o = take("rfi", { hero: q.v1 }, s => s === "raise"), c = take("call_rejam", { hero: q.v1, v1: q.hero }, s => s === "call"); if (!o || !c) return true;
+    const n = w => w.reduce((t, x, k) => t + x * CMB[k], 0), pc = Math.min(1, n(c) / Math.max(1, n(o))), open = q.open || openSize({ hero: q.v1, st: eff }), dead = 2.5 - posted(q.v1), own = posted(q.hero), e = equityVs(i, c); if (e == null) return true;
+    const pot = open + dead, full = 2 * eff + dead - own;                     // Gewinn gegenüber Fold, eigener Blind ist schon weg
+    return (1 - pc) * pot + pc * (e * full - (eff - own) - q.rp / 100 * full) > 0;
+  }
   // Korrektur gegen ein All-in: Bounty und ICM verschieben nur knappe Entscheidungen, und nur wenn der Chart sie nicht schon enthält
   function correct(all, q, i, act, hit) {
+    if (act === "allin" && q.rp >= 4 && ["vs_open", "rejam", "open_call"].includes(q.line)) return rejamOk(all, q, i) ? act : "fold";
     if (!["vs_jam", "call_rejam", "open_call_jam"].includes(q.line)) return act === "callif" ? "call" : act;
     if (!["call", "fold", "callif"].includes(act)) return act;
     const sp = hit.r._sp, hasBp = sp.src === "pko" && sp.bp > 0;
@@ -1149,7 +1158,7 @@
     // Reihenfolge ab dem Platz nach dem BB; Abstand zum Button als Position
     const bi = seats.findIndex(s => s.name === bbN); if (bi < 0) return null;
     const ord = seats.slice(bi + 1).concat(seats.slice(0, bi + 1)), P = {}; ord.forEach((s, k) => { const left = n - 1 - k; P[s.name] = left === 0 ? -2 : left === 1 && (sbN || n === 2) ? -1 : Math.min(6, left - (sbN || n === 2 ? 2 : 1)); });
-    const h = { id: (head.match(/Hand #(\w+)/) || [])[1] || head, file, time: (head.match(/\d{1,2}:\d{2}:\d{2}/) || [""])[0], n, bb, hero, cards, P, seats, order: ord.map(s => s.name), pko: /bounty|\bpko\b|\bko\b|knock\s*out|mystery/i.test(head) || seats.some(s => s.bounty != null), streets: [] };
+    const h = { id: (head.match(/Hand #(\w+)/) || [])[1] || head, file, time: (head.match(/\d{1,2}:\d{2}:\d{2}/) || [""])[0], date: (head.match(/\d{4}[\/-]\d{2}[\/-]\d{2}/) || [""])[0], tid: (head.match(/Tournament #(\d+)/i) || [])[1] || "", table: (blk.match(/^Table '?([^'\n]+?)'? \d+-max/m) || [])[1] || "", n, bb, hero, cards, P, seats, mystery: /mystery/i.test(head), order: ord.map(s => s.name), pko: /bounty|\bpko\b|\bko\b|knock\s*out|mystery/i.test(head) || seats.some(s => s.bounty != null), streets: [] };
     if (P[hero] == null) return null;
     let cur = { name: "Preflop", board: [], acts: [], pot: 0 }, pot = 0, inS = {}, put = {}, level = 0; h.streets.push(cur);
     const add = (w, a) => { inS[w] = (inS[w] || 0) + a; put[w] = (put[w] || 0) + a; pot += a; };
@@ -1170,13 +1179,52 @@
     }
     return h;
   }
+  // ---- Turnier-Zusammenhang: Start-Stack, Bounties, Feld, Final Table. Alles aus den Dateien, nichts zum Eintippen.
+  const TINFO = new Map();                                             // Turniernummer → { players, place } aus der GG-Zusammenfassung
+  function readSummary(text) {
+    const m = String(text).match(/^\s*Tournament #(\d+),?([^\n]*)/); if (!m || /Hand #/.test(text.slice(0, 40))) return false;
+    const pl = text.match(/([\d,]+)\s+Players/i), fin = text.match(/finished (?:the tournament )?in (\d+)/i), nm = m[2];
+    TINFO.set(m[1], { players: pl ? +pl[1].replace(/,/g, "") : null, place: fin ? +fin[1] : null, pko: /bounty|\bpko\b|\bko\b|knock\s*out|mystery/i.test(nm), mystery: /mystery/i.test(nm) }); return !/spin\s*&?\s*gold/i.test(nm);
+  }
+  function context(hands) {
+    const by = new Map(); for (const h of hands) { if (!by.has(h.tid)) by.set(h.tid, []); by.get(h.tid).push(h); }
+    for (const [tid, L] of by) {
+      const info = TINFO.get(tid) || {}, key = h => h.date + " " + h.time.padStart(8, "0"); L.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.id < b.id ? -1 : 1);
+      const S0 = L[0].seats.find(s => s.name === L[0].hero).st * L[0].bb, last = L[L.length - 1], lastT = L.filter(h => h.table === last.table);
+      // Final Table: letzter Tisch, und am Ende saßen dort nur noch so viele wie Plätze übrig waren (oder deutlich weniger als ein voller Tisch)
+      const ft = lastT.length > 1 && last.table && (info.place ? info.place <= 9 && last.n <= info.place + 1 : Math.min(...lastT.map(h => h.n)) <= 3 && Math.max(...lastT.map(h => h.n)) > 3);
+      L.forEach((h, k) => { h.S0 = S0; if (info.pko) h.pko = true; if (info.mystery) h.mystery = true;
+        const w = L.slice(Math.max(0, k - 12), k + 1), avg = w.reduce((s, x) => s + x.seats.reduce((t, y) => t + y.st, 0) * x.bb / x.n, 0) / w.length; h.f = Math.min(1, S0 / avg); // grob: Anteil des Feldes, der noch spielt
+        h.icm = ft && h.table === last.table ? "ft" : info.players >= 40 && h.f < .2 && h.f > .145 ? "bubble" : null;
+        if (h.mystery && h.f > .15) h.pko = false; });                    // Mystery: Bounties erst im Geld
+    }
+  }
+  // Gewinnbares Bounty in Start-Bounties: aus der Datei, sonst geschätzt. Im PKO wächst die Hälfte jedes Bountys mit, im Schnitt mit der Wurzel des Stacks
+  function bountyOf(h, w) { if (!h.pko || !h.S0) return null; const s = h.seats.find(x => x.name === w); if (s.bounty != null) { const min = Math.min(...h.seats.map(x => x.bounty ?? 1e9)); return s.bounty / (h.b0 || min || 1); } return Math.max(1, Math.sqrt(s.st * h.bb / h.S0)); }
+  const bountyWorth = h => .25 + .15 * (1 - (h.f ?? 1));                 // Kurs: ein Start-Bounty ist früh 1/4 Start-Stack wert, später bis 1/2
+  const bountyBB = (h, w) => { const b = bountyOf(h, w); return b ? b * bountyWorth(h) * h.S0 / h.bb : 0; };
+  // Risikoprämie in Punkten. Final Table: ICM (Malmuth-Harville) mit einer üblichen Auszahlung; Bubble: Richtwerte aus dem Kurs, abgeschwächt
+  const PAY = [23, 16.5, 12, 9, 6.8, 5.2, 4, 3.1, 2.5];
+  function icmEq(st, me) {
+    const n = st.length, memo = new Map(), pay = PAY.slice(0, n);
+    const go = (mask, place) => { if (place >= n) return 0; const k = mask * 10 + place; if (memo.has(k)) return memo.get(k); let t = 0, v = 0; for (let i = 0; i < n; i++) if (!(mask >> i & 1)) t += st[i]; if (t <= 0) { const left = n - place; let s = 0; for (let i = place; i < n; i++) s += pay[i]; memo.set(k, s / left); return s / left; }
+      for (let i = 0; i < n; i++) if (!(mask >> i & 1) && st[i] > 0) v += st[i] / t * (i === me ? pay[place] : go(mask | 1 << i, place + 1)); memo.set(k, v); return v; };
+    return go(0, 0);
+  }
+  function riskPremium(h, a, b) {
+    const st = h.seats.map(s => s.st), i = h.seats.findIndex(s => s.name === a), j = h.seats.findIndex(s => s.name === b); if (i < 0 || j < 0 || h.n < 3) return 0;
+    let rp;
+    if (h.icm === "ft") { h.rpc = h.rpc || {}; const k = i + "|" + j; if (h.rpc[k] == null) { const e = Math.min(st[i], st[j]), up = st.slice(), dn = st.slice(); up[i] += e; up[j] -= e; dn[i] -= e; dn[j] += e; const v = icmEq(st, i), u = icmEq(up, i), d = icmEq(dn, i); h.rpc[k] = Math.max(0, (v - d) / (u - d) * 100 - 50); } rp = h.rpc[k]; }
+    else { const avg = st.reduce((x, y) => x + y, 0) / h.n, sz = x => x < avg * .6 ? 0 : x > avg * 1.5 ? 2 : 1; rp = [[5, 8, 10], [6, 12, 20], [2, 6, 25]][sz(st[i])][sz(st[j])] * .5; }
+    return h.pko ? rp / 2 : rp;                                           // Kurs: im Bounty-Turnier sind die Bubble-Faktoren etwa halbiert
+  }
   // Preflop-Lage vor Aktion k → Anfrage an die Charts
   function queryAt(h, k) {
     const acts = h.streets[0].acts, me = acts[k], w = me.w, before = acts.slice(0, k), S = x => h.seats.find(s => s.name === x).st;
     const folded = new Set(before.filter(a => a.t === "fold").map(a => a.w)), live = h.order.filter(x => x !== w && !folded.has(x));
     const mine = before.filter(a => a.w === w && a.t !== "fold"), raises = before.filter(a => a.t === "raise" || a.t === "bet"), last = raises[raises.length - 1];
     const maxOpp = l => Math.max(...l.map(S)), pos = me.pos, fmt = h.pko ? "pko" : "mtt";
-    const mk = (line, vs, o) => { const vst = vs ? S(vs) : maxOpp(live), my = S(w), eff = Math.min(my, vst), q = Object.assign({ fmt, line, hero: pos, st: fmt === "pko" ? my : eff }, o); if (fmt === "pko") { q.vst = vst; if (line === "rfi" || line === "hu" || line === "bb_vs_limp" || line === "vs_limp") q.st = eff, delete q.vst; q.cov = my > vst ? "covering" : "covered"; const sb = h.startBounty, s = h.seats.find(x => x.name === (vs || w)); if (s && s.bounty != null && sb && h.startStack) q.bp = (s.bounty / sb) / (eff * h.bb / h.startStack); } else if (line === "vs_jam") q.vst = eff; return q; };
+    const mk = (line, vs, o) => { const vst = vs ? S(vs) : maxOpp(live), my = S(w), eff = Math.min(my, vst), q = Object.assign({ fmt, line, hero: pos, st: fmt === "pko" ? my : eff }, o); if (fmt === "pko") { q.vst = vst; if (line === "rfi" || line === "hu" || line === "bb_vs_limp" || line === "vs_limp") q.st = eff, delete q.vst; q.cov = my >= vst ? "covering" : "covered"; const o = bountyOf(h, vs || w); if (o) { q.vb = Math.round(o * 100) / 100; q.bp = Math.round(o / Math.max(.1, eff * h.bb / h.S0) * 20) / 20; q.bf = bountyWorth(h); } } else if (line === "vs_jam") q.vst = eff; if (h.icm && vs) q.rp = Math.round(riskPremium(h, w, vs) * 10) / 10; return q; };
     const lastJam = last && last.allin, callersAfter = r => before.slice(before.indexOf(r) + 1).filter(a => a.t === "call" && a.w !== w && !folded.has(a.w));
     if (!raises.length) {
       const limp = before.filter(a => a.t === "call" && a.w !== w);
@@ -1268,12 +1316,17 @@
       return (x, y) => { const f = R[clsOf(x, y)]; return f > 0 ? (val7([x, y, ...board]) >= lim ? f : f * .25) : 0; }; });
     const e = equityMC(h.cards, st.board, ranges), call = Math.min(a.left, a.lvl - a.inB), n = opp.length, behindAllin = opp.every(w => { const s = h.seats.find(x => x.name === w); return (st.put[w] || 0) + (before.filter(x => x.w === w).slice(-1)[0] || { to: 0 }).to >= s.st - .01; });
     if (call > .001) {
-      const need = call / (a.potB + call) + (h.streets.length > 1 && call >= a.left - .01 ? .02 : .01) + (si < 3 && call < a.left * .3 ? 0 : .01);
-      if (!behindAllin && call < a.left - .01 && e > .74 + .04 * (n - 1)) { const to = (a.lvl * 2.8); return to >= (a.left + a.inB) * .45 ? "All-in" : "Raise " + bfmt(to) + " BB"; }
+      const agg = before.filter(x => x.t === "bet" || x.t === "raise").slice(-1)[0], vil = agg ? agg.w : opp[0], S = w => h.seats.find(x => x.name === w).st, frac = call / Math.max(call, a.left);
+      const bty = behindAllin && S(h.hero) >= S(vil) ? bountyBB(h, vil) : 0, rp = h.icm ? riskPremium(h, h.hero, vil) / 100 * frac : 0;
+      const need = call / (a.potB + call + bty) + rp + (h.streets.length > 1 && call >= a.left - .01 ? .02 : .01) + (si < 3 && call < a.left * .3 ? 0 : .01);
+      if (!behindAllin && call < a.left - .01 && e > .8 + .03 * (n - 1)) { const to = (a.lvl * 2.8); return to >= (a.left + a.inB) * .45 ? "All-in" : "Raise " + bfmt(to) + " BB"; }
       return e >= need ? "Call" : "Fold";
     }
     if (behindAllin) return "Check";
     const pre = h.streets[0].acts.filter(x => x.t === "raise"), ag = pre.length && pre[pre.length - 1].w === h.hero, ip = !st.acts.slice(st.acts.indexOf(a) + 1).some(x => x.w !== h.hero) || before.length >= n;
+    const first = !st.acts.slice(0, st.acts.indexOf(a)).some(x => x.t === "check");
+    if (si === 1 && pre.length && !ag && first && opp.some(w => pre[pre.length - 1].w === w)) return "Check"; // zum Angreifer checken
+    if (si === 3 && n === 1 && e < (first ? .1 : .16) && a.left > a.potB * .4) return sizeText(a, 66);        // River ohne Showdown-Wert: bluffen
     if (e >= .66 + .05 * (n - 1)) return sizeText(a, si === 1 ? 33 : 66);
     if (si === 1 && ag && n === 1 && (e >= .5 || ip && e >= .42 || e < .3 && ip)) return sizeText(a, 33);
     return "Check";
@@ -1289,6 +1342,7 @@
     if (f && h.decs.some(d => d.si > 0)) { const out = new Set(h.streets[0].acts.filter(a => a.t === "fold").map(a => a.w)), inn = h.order.filter(w => !out.has(w)); if (inn.length === 2 && inn.includes(h.hero)) h.post = inn; }
   }
   // Postflop zu zweit: der Solver der App rechnet die Hand nach und überschreibt die Sofort-Antwort
+  let LAST = null;
   async function solveHand(h) {
     const f = h.streets[1], [x, y] = h.post, oop = h.order.length === 2 ? (h.P[x] === -2 ? x : y) : (p => p(x) < p(y) ? x : y)(w => (h.P[w] === -1 ? -2 : h.P[w] === -2 ? -1 : 10 - h.P[w])), ip = oop === x ? y : x;
     const left = w => h.seats.find(s => s.name === w).st - (f.put[w] || 0), stack = Math.min(left(x), left(y)); if (stack < .5) return;
@@ -1296,13 +1350,18 @@
     const pre = h.streets[0].acts.filter(a => a.t === "raise"), agOop = pre.length ? pre[pre.length - 1].w === oop : false;
     const pp = w => w === oop ? "O" : "I", cn = LF.canon(f.board.map(cardNo));
     // größter Baum, der schnell genug ist
-    const oR = RR(oop), iR = RR(ip), TREES = [["wide", 0], ["normal", 0], ["fast", 0], ["fast", 1]]; let cfg, est;
-    for (const [tr, slim] of TREES) { const sizes = pfFlopSizes(tr, agOop); if (slim) { sizes[0].raise = ""; sizes[0].max = 1; } cfg = pfConfig({ oopR: oR, ipR: iR, board: cn.cards, pot: f.pot, stack, sizes, rake: 0, rakeCap: 0 }); est = await PF.call({ cmd: "estimate", cfg }); if (est.bytes < 2.2e8) break; }
+    const same = LAST && LAST.id === h.id && LAST.live() ? LAST : null; let job, hs;
+    if (same) { job = same.job; hs = same.hs; } else { LAST = null;
+    const oR = RR(oop), iR = RR(ip), limped = !pre.length; let cfg, est;
+    for (let lv0 = 0; lv0 < 4; lv0++) { const big = lv0 === 0 ? "33, 75" : "33", o = limped ? "33" : agOop ? big : "", p = limped ? "33" : agOop ? (lv0 < 3 ? "33" : "") : big;
+      const sizes = [lv0 < 2 ? { oop: o, ip: p, raise: "3", max: 2 } : { oop: o, ip: p, raise: "", max: 1 }, { oop: "66", ip: "66", raise: "", max: 1 }, { oop: "75", ip: "75", raise: "", max: 1 }];
+      cfg = pfConfig({ oopR: oR, ipR: iR, board: cn.cards, pot: f.pot, stack, sizes, rake: 0, rakeCap: 0 }); est = await PF.call({ cmd: "estimate", cfg }); if (est.bytes < 2.6e8) break; }
     h.mb = Math.round(est.bytes / 1e6);
-    const job = { kind: "flop", cache: new Map(), perm: cn.perm, cfg, board: f.board, oopPos: "O", ipPos: "I" };
+    job = { kind: "flop", cache: new Map(), perm: cn.perm, cfg, board: f.board, oopPos: "O", ipPos: "I" };
     const su = await PF.call({ cmd: "setup", cfg, maxBytes: 9e8 }); if (!su.ok) return; const t0 = performance.now();
     const res = await PF.call({ cmd: "run", maxIter: 80, target: 1.5, every: 10 }); if (res.stopped) return; h.ms = Math.round(performance.now() - t0); h.ex = res.expl;
-    const hs = await PF.call({ cmd: "hands" }); job.hands = { h: hs.h, w: hs.w };
+    hs = await PF.call({ cmd: "hands" }); job.hands = { h: hs.h, w: hs.w };
+    const seen = pfs.result; LAST = { id: h.id, job, hs, live: () => !lv.resident && pfs.result === seen }; }
     const hp = h.hero === oop ? 0 : 1, c = h.cards.map(z => lvMapCard(job, cardNo(z))), lo = Math.min(...c), hi = Math.max(...c), hc = hs.h[hp], N = hc.length / 2; let hx = -1; for (let i = 0; i < N; i++) if (hc[2 * i] === lo && hc[2 * i + 1] === hi) hx = i; if (hx < 0) return;
     for (const d of h.decs) { if (!d.si) continue;
       const snap = h.streets.slice(1, d.si + 1).map((s, i) => ({ board: s.board, acts: s.acts.slice(0, i + 1 === d.si ? d.k : undefined).map(a => ({ pos: pp(a.w), t: a.t, to: a.to, allin: a.allin })) }));
@@ -1310,18 +1369,29 @@
       const n = await lvNode(job, path.node); if (n.type !== 0 || n.player !== hp) continue;
       const tot = path.reach[1 - hp].reduce((s, v) => s + v, 0); if (tot < .3) continue;     // Gegner käme so nie hierher → Sofort-Antwort behalten
       const v = await PF.call({ cmd: "values", node: path.node, player: hp, reach: path.reach[1 - hp] }); if (!v.values) continue;
-      let b = -1; n.children.forEach((ch, k) => { if (b < 0 || v.values[k * N + hx] > v.values[b * N + hx]) b = k; });
+      const vil = h.post.find(w => w !== h.hero), S = w => h.seats.find(x => x.name === w).st, toC = d.a.lvl - d.a.inB, evs = n.children.map((ch, k) => v.values[k * N + hx]);
+      if (toC > .001 && (h.icm || h.pko)) { const ci = n.children.findIndex(ch => ch.type === 2 || ch.type === 5 && ch.amt <= d.a.lvl + .01), c1 = Math.min(d.a.left, toC);
+        if (ci >= 0) { const allin = d.a.left <= toC + .01 || S(vil) - (h.streets[d.si].put[vil] || 0) - d.a.lvl < .01, bty = allin && S(h.hero) >= S(vil) ? bountyBB(h, vil) : 0;
+          if (bty) { const rw = path.reach[1 - hp], oc = hs.h[1 - hp], back = new Map(); for (let i = 0; i < rw.length; i++) if (rw[i] > 0) back.set(oc[2 * i + 1] * 52 + oc[2 * i], rw[i]); // Karten im Solver-Bild
+            const inv = c => { for (let s = 0; s < 4; s++) if (lvMapCard(job, (c >> 2) * 4 + s) === c) return (c >> 2) * 4 + s; return c; }, m2 = new Map(); for (const [k, x] of back) { const p = inv(k / 52 | 0), q = inv(k % 52); m2.set(Math.max(p, q) * 52 + Math.min(p, q), x); }
+            evs[ci] += bty * equityMC(h.cards, h.streets[d.si].board, [(x, y) => m2.get(Math.max(x, y) * 52 + Math.min(x, y)) || 0], 800); }
+          if (h.icm) evs[ci] -= riskPremium(h, h.hero, vil) / 100 * c1 / Math.max(c1, d.a.left) * (d.a.potB + c1); } }
+      let b = -1; evs.forEach((x, k) => { if (b < 0 || x > evs[b]) b = k; }); d.evs = n.children.map((ch, k) => ({ y: ch.type, amt: ch.amt, ev: evs[k] }));
       const ch = n.children[b], a = d.a, call = a.lvl - a.inB;
       let t = ch.type === 0 ? "Fold" : ch.type === 1 ? "Check" : ch.type === 2 ? "Call" : ch.type === 5 || ch.amt >= (a.left + a.inB) * .9 ? "All-in" : ch.type === 3 ? "Bet " + (p => [33, 66, 75].find(z => Math.abs(z - p) <= 3) || p)(Math.round(ch.amt / a.potB * 100)) + " %" : "Raise " + bfmt(ch.amt) + " BB";
       if (t === "Fold" && call < .001) t = "Check"; if (t === "Check" && call > .001) continue; if (t === "All-in" && call > .001 && call >= a.left - .01) t = "Call";
       d.text = t; d.solved = true; }
   }
+  // Gelöste Hände bleiben auf dem Gerät, damit sie beim nächsten Laden sofort da sind
+  const SOLV = "2"; let KEPT = lsGet("rye-solved", null); if (!KEPT || KEPT.v !== SOLV) KEPT = { v: SOLV, h: {} };
+  function keep(h) { KEPT.h[h.id] = h.decs.map(d => d.solved ? d.text : 0); const k = Object.keys(KEPT.h); if (k.length > 4000) for (const x of k.slice(0, 500)) delete KEPT.h[x]; lsSet("rye-solved", KEPT); }
+  function recall(h) { const k = KEPT.h[h.id]; if (!k || k.length !== h.decs.length) return; k.forEach((t, i) => { if (t) { h.decs[i].text = t; h.decs[i].solved = true; } }); h.solved = true; }
   const lvFree = () => !lv.running && !pfs.busy && !lib.busy && !lv.queue.some(j => j.status === "wait");
   async function solveAll() {
     if (TV.busy) return; TV.busy = true; const gen = TV.gen;
     try { for (const h of TV.hands) { if (TV.gen !== gen) break; if (!h.post || h.solved) continue; while (!lvFree()) { await new Promise(r => setTimeout(r, 1500)); if (TV.gen !== gen) return; }
       if (lv.resident) { lv.resident.status = "evicted"; lv.resident = null; }
-      const jobMark = lv.running = { done: Promise.resolve(), H: h }; try { await solveHand(h); } catch (e) { h.err = String(e && (e.message || e.error) || e); } finally { if (lv.running === jobMark) lv.running = null; } h.solved = true; paintHand(h); lvPump(); } }
+      const jobMark = lv.running = { done: Promise.resolve(), H: h }; try { await solveHand(h); } catch (e) { h.err = String(e && (e.message || e.error) || e); } finally { if (lv.running === jobMark) lv.running = null; } h.solved = true; if (!h.err) keep(h); paintHand(h); lvPump(); } }
     finally { TV.busy = false; if (TV.gen !== gen) solveAll(); }
   }
   // ---- Anzeige: Hand und je Entscheidung nur die Action
@@ -1335,7 +1405,7 @@
     tvBox.innerHTML = `<style>#tResults .tv-g{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px}#tResults .tv-x{border:1px solid var(--line,#ccc);border-radius:12px;padding:10px 12px}#tResults .tv-h,#tResults .tv-d{display:flex;justify-content:space-between;align-items:baseline;gap:10px}#tResults .tv-h{color:var(--muted);font-size:13px;margin-bottom:4px}#tResults .tv-d b{font-family:var(--font-display);font-size:24px;line-height:1.25}#tResults .tv-c{font-family:var(--font-mono);font-weight:700;margin-right:3px;color:var(--ink,inherit)}#tResults .tv-c.r{color:#c62828}</style><h2 class="cash-h">Turniere</h2>` +
       (!DATA || !DATA.length ? `<p class="hint">Entsperre zuerst deine Ranges unter „Mehr → Range-Charts → Turnier“.</p>` : `<div class="tv-g">${TV.hands.map((h, i) => hs.includes(h) ? `<div class="tv-x" data-tv="${i}">${handHtml(h)}</div>` : "").join("")}</div>`);
   }
-  function runTour() { TV.gen++; if (DATA && DATA.length) { for (const h of TV.hands) if (!h.decs) try { analyze(h); } catch (e) { h.err = String(e.message || e); h.decs = []; } } renderTour(); if (DATA && DATA.length) solveAll(); }
+  function runTour() { TV.gen++; context(TV.hands); if (DATA && DATA.length) { for (const h of TV.hands) if (!h.decs) try { analyze(h); recall(h); } catch (e) { h.err = String(e.message || e); h.decs = []; } } renderTour(); if (DATA && DATA.length) solveAll(); }
   function addTour(text, file) {
     const blocks = String(text).replace(/\r/g, "").split(/\n(?=(?:Poker|PokerStars) Hand #)/), rest = []; let n = 0;
     for (const b of blocks) { if (!isTour(b)) { rest.push(b); continue; } const h = parseTour(b, file); if (h && !TV.hands.some(x => x.id === h.id)) { TV.hands.push(h); n++; } }
@@ -1343,14 +1413,86 @@
   }
   if (typeof window.parseHH === "function" && typeof window.loadSessionFiles === "function") {
     const pHH = window.parseHH, load = window.loadSessionFiles;
-    window.parseHH = (text, file) => pHH(addTour(text, file).rest, file);
+    window.parseHH = (text, file) => readSummary(text) ? [] : pHH(addTour(text, file).rest, file);
     window.loadSessionFiles = async function (files) {
       const n0 = TV.hands.length; const r = await load.apply(this, arguments); const n = TV.hands.length - n0;
-      if (n) { await window.RYE.ready; TV.hands.sort((a, b) => a.id < b.id ? -1 : 1); runTour(); const s = el("sStatusText"), other = sess.items.length || sessC.hands.length; if (s) sStatus("ok", (other ? s.textContent.replace(/\.$/, "") + " und " : "") + n + " Turnierhände."); }
+      if (n) { await window.RYE.ready; TV.hands.sort((a, b) => (a.date + a.time.padStart(8, "0") + a.id) < (b.date + b.time.padStart(8, "0") + b.id) ? -1 : 1); for (const h of TV.hands) h.decs = null; runTour(); const s = el("sStatusText"), other = sess.items.length || sessC.hands.length; if (s) sStatus("ok", (other ? s.textContent.replace(/\.$/, "") + " und " : "") + n + " Turnierhände."); }
       return r;
     };
     el("sClear") && el("sClear").addEventListener("click", () => { TV.hands = []; TV.gen++; renderTour(); });
   }
   // ==REVIEW-END==
+  // ==VIDEO-BEGIN== Turniertische im Video: gleicher Tischleser wie Rush & Cash, aber eigene Antwort – nur die Action
+  const VT = { mode: lsGet("rye-vmode", "auto"), auto: 0, seen: 0, queue: [], busy: false };
+  const vtOn = () => VT.mode === "mtt" || VT.mode === "pko" || VT.mode === "auto" && VT.auto > 0;
+  const NAMES9 = ["UTG", "UTG+1", "UTG+2", "LJ", "HJ", "CO", "BTN", "SB", "BB"];
+  // Ante im Pot, bevor jemand spielt: gibt es bei Turnieren, nicht bei Rush & Cash. Mehr als 6 Plätze: Turnier
+  function vtDetect(raw) {
+    if (!raw || (raw.board || 0) > 0 || raw.pot == null) return; const s = raw.seats || [], bets = s.reduce((a, x) => a + (+x.bet || 0), 0), dead = raw.pot - bets;
+    VT.auto = Math.max(-6, Math.min(6, VT.auto + (s.length > 6 || dead >= .45 && dead <= 2.2 ? 1 : dead > -.1 && dead < .2 ? -1 : 0)));
+  }
+  // Tracker-Hand → gleiche Form wie eine Handhistorie, die offene Entscheidung als letzte Aktion
+  function vtHand(H, d) {
+    const n = H.order.length, P = {}; H.order.forEach((p, k) => { const left = n - 1 - k; P[p] = left === 0 ? -2 : left === 1 ? -1 : Math.min(6, left - 2); });
+    const avg = H.slots.reduce((a, s) => a + s.start, 0) / H.slots.length, pko = VT.mode === "pko";
+    const h = { id: H.id, n, bb: 1, hero: H.heroPos, P, order: H.order.slice(), pko, S0: pko ? Math.max(5, avg * .4) : null, f: .4, seats: H.slots.map(s => ({ name: s.pos, st: s.start, bounty: null })), streets: [], cards: [H.cards.slice(0, 2), H.cards.slice(2, 4)].map(normCard), time: "" };
+    let pot = H.ante || 0; const put = {}; const upto = d ? d.street : H.street;
+    for (let si = 0; si <= upto; si++) {
+      const st = H.streets[si], inS = {}; let level = 0; if (si === 0) { for (const [p, v] of [["SB", .5], ["BB", 1]]) if (P[p] != null) { inS[p] = v; put[p] = v; pot += v; } level = 1; }
+      const cur = { name: ["Preflop", "Flop", "Turn", "River"][si], board: st.board.slice(), acts: [], pot, put: Object.assign({}, put) };
+      const push = (w, t, to, allin) => { if (P[w] == null) return; const s = h.seats.find(x => x.name === w), a = { w, pos: P[w], potB: pot, lvl: level, inB: inS[w] || 0, left: s.st - (put[w] || 0), hero: w === h.hero, t }; if (to != null && to > (inS[w] || 0)) { const add = Math.min(to - (inS[w] || 0), a.left); inS[w] = (inS[w] || 0) + add; put[w] = (put[w] || 0) + add; pot += add; level = Math.max(level, inS[w]); } a.to = inS[w] || 0; a.allin = !!allin || s.st - (put[w] || 0) < .06; cur.acts.push(a); };
+      const acts = d && si === d.street ? st.acts.slice(0, d.nActs) : st.acts;
+      // gefoldet ist, wer schon beim ersten Bild keine Karten mehr hatte: Reihenfolge der Plätze einhalten
+      const seq = si === 0 ? acts.map((a, i) => ({ a, i })).sort((x, y) => { const r0 = acts.findIndex(z => z.t === "raise" || z.t === "bet"), fx = x.a.t === "fold", fy = y.a.t === "fold"; return fx && fy || r0 >= 0 && (x.i > r0 && y.i > r0) ? x.i - y.i : H.order.indexOf(x.a.pos) - H.order.indexOf(y.a.pos) || x.i - y.i; }).map(x => x.a) : acts;
+      for (const a of (si === 0 && acts.filter(a => a.t === "raise").length > 1 ? acts : seq)) push(a.pos, a.t, a.to, a.allin);
+      if (d && si === d.street) push(h.hero, "fold");
+      h.streets.push(cur);
+    }
+    const gone = new Set(h.streets.flatMap(s => s.acts.slice(0, -1).concat(s === h.streets[upto] ? [] : s.acts.slice(-1))).filter(a => a.t === "fold").map(a => a.w)), inn = h.order.filter(w => !gone.has(w)); h.post = upto > 0 && inn.length === 2 && inn.includes(h.hero) ? inn : null; h.rg = H.rg || (H.rg = {}); return h;
+  }
+  function vtDecide(H, d) {
+    d.nActs = H.streets[d.street].acts.length; d.tv = true;
+    try { const h = vtHand(H, d), st = h.streets[d.street], a = st.acts[st.acts.length - 1], k = st.acts.length - 1;
+      if (d.street === 0) { const q = queryAt(h, k); d.text = q ? fixPre(h, a, decideIdx(DATA, q, clsOf(cardNo(h.cards[0]), cardNo(h.cards[1])))) : a.lvl - a.inB > .001 ? null : "Check"; d.q = q; }
+      else if (st.board.length >= 3 && st.board.every(Boolean)) { d.text = quickPost(h, d.street, a); if (h.post) { h.decs = [{ si: d.street, k, a, name: st.name, text: d.text, vd: d }]; VT.queue = VT.queue.filter(x => x.id !== h.id); VT.queue.push(h); vtPump(); } }
+    } catch (e) { d.err = String(e && e.stack || e); }
+  }
+  async function vtPump() {
+    if (VT.busy) return; VT.busy = true;
+    try { while (VT.queue.length) { while (!lvFree() || TV.busy && lv.running) await new Promise(r => setTimeout(r, 400)); const h = VT.queue.pop(); const mark = lv.running = { done: Promise.resolve(), H: h }; if (lv.resident) { lv.resident.status = "evicted"; lv.resident = null; }
+      try { await solveHand(h); } catch (e) {} finally { if (lv.running === mark) lv.running = null; } for (const d of h.decs) if (d.solved && d.vd) { d.vd.text = d.text; d.vd.solved = true; } if (vr.cur && vr.cur.cash) window.renderVPanel(vr.cur); renderTimeline(); } } finally { VT.busy = false; }
+  }
+  const vtCards = H => cHtml([H.cards.slice(0, 2), H.cards.slice(2, 4)].map(normCard));
+  function vtInstall() {
+    if (typeof window.cashFrame !== "function" || typeof CASH === "undefined" || typeof ct === "undefined") return;
+    CASH.POST_ORDER.splice(CASH.POST_ORDER.indexOf("UTG") + 1, 0, "UTG+1", "UTG+2", "LJ");
+    const o = { pos: CASH.posNames, cls: CASH.classify, ev: CASH.evaluate, frame: window.cashFrame, panel: window.renderVPanel, row: window.cashTimelineRow, lvS: window.lvStart, lvT: window.lvTurnStart, lvN: window.lvNeed };
+    CASH.posNames = n => n > 6 ? NAMES9.filter(x => n >= 9 || x !== "UTG+2" && (n === 8 || x !== "UTG+1")) : o.pos(n);
+    CASH.classify = function () { return vtOn() ? { none: false, tv: true } : o.cls.apply(this, arguments); };
+    CASH.evaluate = function (ctx) { return ctx && ctx.tv ? { tv: true, notes: [] } : o.ev.apply(this, arguments); };
+    window.lvStart = H => H.tv ? (H.lvStarted = true) : o.lvS(H); window.lvTurnStart = H => H.tv ? void 0 : o.lvT(H); window.lvNeed = (H, d) => H.tv ? void 0 : o.lvN(H, d);
+    window.cashFrame = function (raw, t, manual) {
+      vtDetect(raw); if (vtOn() && !(DATA && DATA.length)) { VT.lock = true; } const before = ct.hand && ct.hand.decs.length, H0 = ct.hand;
+      if (!vtOn()) return o.frame(raw, t, manual);
+      if (ct.hand) ct.hand.tv = true; const r = o.frame(raw, t, manual), H = ct.hand; if (!H) return r;
+      if (!H.tv) H.tv = true;
+      if (H.street === 0 && raw.pot != null) { const dead = raw.pot - (raw.seats || []).reduce((a, x) => a + (+x.bet || 0), 0); if (dead > .3 && dead < 2.5) H.ante = dead; }
+      let fresh = false; for (const d of H.decs) if (!d.tv) { vtDecide(H, d); fresh = true; } if (fresh) { window.renderVPanel(vr.cur); renderTimeline(); }
+      const l = el("vLive"); if (l) l.textContent = l.textContent.replace("Rush & Cash erkannt", "Turnier erkannt").replace("6-max-Tisch", "Turniertisch");
+      return r;
+    };
+    window.renderVPanel = function (sp) {
+      if (!(sp && sp.cash && sp.H.tv)) return o.panel.apply(this, arguments);
+      const m = el("vMultiWrap"); if (m) m.hidden = true; const H = sp.H, d = sp.d, b = d.street ? H.streets[d.street].board.filter(Boolean).map(normCard) : [];
+      el("vPanel").innerHTML = `<div class="tv-v"><div>${vtCards(H)}${b.length ? `<span class="tv-b">${cHtml(b)}</span>` : ""}</div><div class="tv-a">${esc(DATA && DATA.length ? d.text || "–" : "Ranges entsperren")}</div></div>`;
+    };
+    window.cashTimelineRow = function (sp, tr) {
+      if (!sp.H.tv) return o.row.apply(this, arguments);
+      tr.innerHTML = `<td class="mono">${Math.floor(sp.t / 60)}:${String(Math.floor(sp.t % 60)).padStart(2, "0")}</td><td>${["Preflop", "Flop", "Turn", "River"][sp.d.street]}</td><td>${vtCards(sp.H)}</td><td class="mono">${esc(sp.H.heroPos)}</td><td colspan="4"><b>${esc(sp.d.text || "–")}</b></td>`;
+    };
+    const wrap = el("vPanel"); if (wrap && !el("vtMode")) { const s = document.createElement("div"); s.className = "vtmode"; s.innerHTML = `<style>.vtmode{margin:0 0 10px}.tv-v{text-align:center;padding:14px 6px}.tv-v .tv-c{font-family:var(--font-mono);font-weight:700;font-size:20px;margin-right:4px}.tv-c.r{color:#c62828}.tv-b{margin-left:16px}.tv-a{font-family:var(--font-display);font-weight:700;font-size:64px;line-height:1.1;margin-top:6px}</style><label class="field" for="vtMode">Tisch mit mehr als 3 Spielern<select id="vtMode"><option value="auto">automatisch</option><option value="mtt">Turnier</option><option value="pko">Turnier mit Bounty (PKO)</option><option value="cash">Rush &amp; Cash</option></select></label>`; wrap.before(s); el("vtMode").value = VT.mode; el("vtMode").onchange = e => { VT.mode = e.target.value; lsSet("rye-vmode", VT.mode); }; }
+  }
+  try { vtInstall(); } catch (e) { console.warn("Turnier-Video:", e); }
+  // ==VIDEO-END==
   window.renderCashCharts();
 })();
