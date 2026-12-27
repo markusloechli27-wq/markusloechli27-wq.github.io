@@ -1423,19 +1423,24 @@
   }
   // ==REVIEW-END==
   // ==VIDEO-BEGIN== Turniertische im Video: gleicher Tischleser wie Rush & Cash, aber eigene Antwort – nur die Action
-  const VT = { mode: lsGet("rye-vmode", "auto"), auto: 0, seen: 0, queue: [], busy: false };
-  const vtOn = () => VT.mode === "mtt" || VT.mode === "pko" || VT.mode === "auto" && VT.auto > 0;
+  const VT = { mode: lsGet("rye-vmode", "auto"), by: {}, queue: [], busy: false };
+  const vtTab = () => vr.multi || document.body.classList.contains("tm-on") ? vr.curTable || 0 : 0;
+  const vtOn = () => VT.mode === "mtt" || VT.mode === "pko" || VT.mode === "auto" && (VT.by[vtTab()] || 0) > 1;
   const NAMES9 = ["UTG", "UTG+1", "UTG+2", "LJ", "HJ", "CO", "BTN", "SB", "BB"];
-  // Ante im Pot, bevor jemand spielt: gibt es bei Turnieren, nicht bei Rush & Cash. Mehr als 6 Plätze: Turnier
+  // Ante im Pot, solange die Blinds noch vor den Spielern liegen: gibt es bei Turnieren, nicht bei Rush & Cash und nicht bei Spin & Gold
   function vtDetect(raw) {
-    if (!raw || (raw.board || 0) > 0 || raw.pot == null) return; const s = raw.seats || [], bets = s.reduce((a, x) => a + (+x.bet || 0), 0), dead = raw.pot - bets;
-    VT.auto = Math.max(-6, Math.min(6, VT.auto + (s.length > 6 || dead >= .45 && dead <= 2.2 ? 1 : dead > -.1 && dead < .2 ? -1 : 0)));
+    if (!raw || (raw.board || 0) > 0 || raw.pot == null) return; const s = raw.seats || [], b = s.map(x => +x.bet || 0), t = vtTab();
+    if (!b.some(x => Math.abs(x - .5) < .03) || !b.some(x => x >= .97)) return;
+    const dead = raw.pot - b.reduce((a, x) => a + x, 0), up = !raw.prize && (s.length > 6 || dead >= .17 && dead <= 2.2);
+    VT.by[t] = Math.max(-6, Math.min(6, (VT.by[t] || 0) + (up ? 1 : Math.abs(dead) < .1 ? -1 : 0)));
   }
+  // Stick und Kamera können ein laufendes Spiel zeigen: dort erst antworten, wenn die Hand vorbei ist (nur Auswertung, nie während des Spiels)
+  const vtText = (H, d) => !(DATA && DATA.length) ? "Ranges entsperren" : vr.cam && !H.done && !H.heroFolded ? "…" : d.text || "–";
   // Tracker-Hand → gleiche Form wie eine Handhistorie, die offene Entscheidung als letzte Aktion
   function vtHand(H, d) {
     const n = H.order.length, P = {}; H.order.forEach((p, k) => { const left = n - 1 - k; P[p] = left === 0 ? -2 : left === 1 ? -1 : Math.min(6, left - 2); });
     const avg = H.slots.reduce((a, s) => a + s.start, 0) / H.slots.length, pko = VT.mode === "pko";
-    const h = { id: H.id, n, bb: 1, hero: H.heroPos, P, order: H.order.slice(), pko, S0: pko ? Math.max(5, avg * .4) : null, f: .4, seats: H.slots.map(s => ({ name: s.pos, st: s.start, bounty: null })), streets: [], cards: [H.cards.slice(0, 2), H.cards.slice(2, 4)].map(normCard), time: "" };
+    const h = { id: H.id + H.cards + (H.table || 0), n, bb: 1, hero: H.heroPos, P, order: H.order.slice(), pko, S0: pko ? Math.max(5, avg * .4) : null, f: .4, seats: H.slots.map(s => ({ name: s.pos, st: s.start, bounty: null })), streets: [], cards: [H.cards.slice(0, 2), H.cards.slice(2, 4)].map(normCard), time: "" };
     let pot = H.ante || 0; const put = {}; const upto = d ? d.street : H.street;
     for (let si = 0; si <= upto; si++) {
       const st = H.streets[si], inS = {}; let level = 0; if (si === 0) { for (const [p, v] of [["SB", .5], ["BB", 1]]) if (P[p] != null) { inS[p] = v; put[p] = v; pot += v; } level = 1; }
@@ -1460,19 +1465,36 @@
   async function vtPump() {
     if (VT.busy) return; VT.busy = true;
     try { while (VT.queue.length) { while (!lvFree() || TV.busy && lv.running) await new Promise(r => setTimeout(r, 400)); const h = VT.queue.pop(); const mark = lv.running = { done: Promise.resolve(), H: h }; if (lv.resident) { lv.resident.status = "evicted"; lv.resident = null; }
-      try { await solveHand(h); } catch (e) {} finally { if (lv.running === mark) lv.running = null; } for (const d of h.decs) if (d.solved && d.vd) { d.vd.text = d.text; d.vd.solved = true; } if (vr.cur && vr.cur.cash) window.renderVPanel(vr.cur); renderTimeline(); } } finally { VT.busy = false; }
+      try { await solveHand(h); } catch (e) {} finally { if (lv.running === mark) lv.running = null; } for (const d of h.decs) if (d.solved && d.vd) { d.vd.text = d.text; d.vd.solved = true; } if (vr.cur && vr.cur.cash) window.renderVPanel(vr.cur); renderTimeline(); if (typeof tmRender === "function") tmRender(true); } } finally { VT.busy = false; }
   }
   const vtCards = H => cHtml([H.cards.slice(0, 2), H.cards.slice(2, 4)].map(normCard));
   function vtInstall() {
     if (typeof window.cashFrame !== "function" || typeof CASH === "undefined" || typeof ct === "undefined") return;
     CASH.POST_ORDER.splice(CASH.POST_ORDER.indexOf("UTG") + 1, 0, "UTG+1", "UTG+2", "LJ");
-    const o = { pos: CASH.posNames, cls: CASH.classify, ev: CASH.evaluate, frame: window.cashFrame, panel: window.renderVPanel, row: window.cashTimelineRow, lvS: window.lvStart, lvT: window.lvTurnStart, lvN: window.lvNeed };
+    const o = { pos: CASH.posNames, cls: CASH.classify, ev: CASH.evaluate, frame: window.cashFrame, panel: window.renderVPanel, row: window.cashTimelineRow, seats: window.cashSeatsFromRaw, read: window.handleRead, field: window.tmField, quad: window.quadField, bar: window.mtBar, lvS: window.lvStart, lvT: window.lvTurnStart, lvN: window.lvNeed };
     CASH.posNames = n => n > 6 ? NAMES9.filter(x => n >= 9 || x !== "UTG+2" && (n === 8 || x !== "UTG+1")) : o.pos(n);
     CASH.classify = function () { return vtOn() ? { none: false, tv: true } : o.cls.apply(this, arguments); };
     CASH.evaluate = function (ctx) { return ctx && ctx.tv ? { tv: true, notes: [] } : o.ev.apply(this, arguments); };
     window.lvStart = H => H.tv ? (H.lvStarted = true) : o.lvS(H); window.lvTurnStart = H => H.tv ? void 0 : o.lvT(H); window.lvNeed = (H, d) => H.tv ? void 0 : o.lvN(H, d);
+    window.cashSeatsFromRaw = raw => { // Heads-up kennt der Rush-&-Cash-Leser nicht
+      const S = o.seats(raw); if (S || !vtOn()) return S; const s = (raw.seats || []).filter(x => typeof x.stack === "number"); if (s.length !== 2) return S;
+      const hi = Math.max(0, s.findIndex(x => x.hero)), two = [s[hi], s[1 - hi]]; let d = two.findIndex(x => x.dealer); if (d < 0) d = two.findIndex(x => Math.abs((x.bet || 0) - .5) < .02); if (d < 0) return S;
+      return { n: 2, seats: two.map((x, i) => ({ pos: i === d ? "SB" : "BB", stack: x.stack, bet: x.bet || 0, cards: x.cards !== false, hero: i === 0, ang: x.ang })), heroPos: d === 0 ? "SB" : "BB", notes: [], order: ["SB", "BB"] };
+    };
+    // Turniertische jeder Größe gehen an den Handtracker, auch zu zweit, zu dritt und im Tischmodus mit mehreren Tischen
+    window.handleRead = function (r, t, manual) {
+      if (r && r.ok && r.raw) { vtDetect(r.raw); if (vtOn()) { const raw = r.raw, T = vtTab(); if (raw.seats.length < 2) return; vr.seatHist = (vr.seatHist || []).concat(raw.seats.length).slice(-12); vr.game = "cash"; vr.pending = null; if (vr.tables[T]) vr.tables[T].tour = true; return window.cashFrame(raw, t, manual); } if (vr.tables[vtTab()]) vr.tables[vtTab()].tour = false; }
+      return o.read.apply(this, arguments);
+    };
+    const vtLast = i => { for (let j = vr.spots.length - 1; j >= 0; j--) { const s = vr.spots[j]; if ((s.table || 0) === i && s.cash && s.H.tv) return s; } return null; };
+    const vtBoard = sp => sp.d.street ? sp.H.streets[sp.d.street].board.filter(Boolean).map(normCard) : [];
+    window.tmField = function (i) {
+      const T = vr.tables[i]; return T && T.tour ? box(i, vtLast(i), "tmf", "tmf-head") : o.field.apply(this, arguments);
+    };
+    const box = (i, sp, cls, head) => { const b = sp ? vtBoard(sp) : []; return `<div class="${cls} idle"><div class="${head}"><b>Tisch ${i + 1}</b></div>${sp ? `<div class="tv-v"><div>${vtCards(sp.H)}${b.length ? `<span class="tv-b">${cHtml(b)}</span>` : ""}</div><div class="tv-a">${esc(vtText(sp.H, sp.d))}</div></div>` : `<p class="muted">Turnier erkannt</p>`}</div>`; };
+    if (o.quad) window.quadField = function (i) { const T = vr.tables[i]; return T && T.tour ? box(i, vtLast(i), "qfield", "qf-head") : o.quad.apply(this, arguments); };
+    window.mtBar = function () { const r = o.bar.apply(this, arguments), bar = el("vTabBar"); if (bar && !bar.hidden) bar.querySelectorAll("[data-vtc]").forEach(b => { const sp = vr.spots[+b.dataset.vtc]; if (!sp || !sp.cash || !sp.H.tv) return; const x = vtBoard(sp); b.innerHTML = `<b>Tisch ${(sp.table || 0) + 1}</b><span>${vtCards(sp.H)}${x.length ? " · " + cHtml(x) : ""}</span><b>${esc(vtText(sp.H, sp.d))}</b>`; }); return r; };
     window.cashFrame = function (raw, t, manual) {
-      vtDetect(raw); if (vtOn() && !(DATA && DATA.length)) { VT.lock = true; } const before = ct.hand && ct.hand.decs.length, H0 = ct.hand;
       if (!vtOn()) return o.frame(raw, t, manual);
       if (ct.hand) ct.hand.tv = true; const r = o.frame(raw, t, manual), H = ct.hand; if (!H) return r;
       if (!H.tv) H.tv = true;
@@ -1484,13 +1506,13 @@
     window.renderVPanel = function (sp) {
       if (!(sp && sp.cash && sp.H.tv)) return o.panel.apply(this, arguments);
       const m = el("vMultiWrap"); if (m) m.hidden = true; const H = sp.H, d = sp.d, b = d.street ? H.streets[d.street].board.filter(Boolean).map(normCard) : [];
-      el("vPanel").innerHTML = `<div class="tv-v"><div>${vtCards(H)}${b.length ? `<span class="tv-b">${cHtml(b)}</span>` : ""}</div><div class="tv-a">${esc(DATA && DATA.length ? d.text || "–" : "Ranges entsperren")}</div></div>`;
+      el("vPanel").innerHTML = `<div class="tv-v"><div>${vtCards(H)}${b.length ? `<span class="tv-b">${cHtml(b)}</span>` : ""}</div><div class="tv-a">${esc(vtText(H, d))}</div></div>`;
     };
     window.cashTimelineRow = function (sp, tr) {
       if (!sp.H.tv) return o.row.apply(this, arguments);
-      tr.innerHTML = `<td class="mono">${Math.floor(sp.t / 60)}:${String(Math.floor(sp.t % 60)).padStart(2, "0")}</td><td>${["Preflop", "Flop", "Turn", "River"][sp.d.street]}</td><td>${vtCards(sp.H)}</td><td class="mono">${esc(sp.H.heroPos)}</td><td colspan="4"><b>${esc(sp.d.text || "–")}</b></td>`;
+      tr.innerHTML = `<td class="mono">${Math.floor(sp.t / 60)}:${String(Math.floor(sp.t % 60)).padStart(2, "0")}</td><td>${["Preflop", "Flop", "Turn", "River"][sp.d.street]}</td><td>${vtCards(sp.H)}</td><td class="mono">${esc(sp.H.heroPos)}</td><td colspan="4"><b>${esc(vtText(sp.H, sp.d))}</b></td>`;
     };
-    const wrap = el("vPanel"); if (wrap && !el("vtMode")) { const s = document.createElement("div"); s.className = "vtmode"; s.innerHTML = `<style>.vtmode{margin:0 0 10px}.tv-v{text-align:center;padding:14px 6px}.tv-v .tv-c{font-family:var(--font-mono);font-weight:700;font-size:20px;margin-right:4px}.tv-c.r{color:#c62828}.tv-b{margin-left:16px}.tv-a{font-family:var(--font-display);font-weight:700;font-size:64px;line-height:1.1;margin-top:6px}</style><label class="field" for="vtMode">Tisch mit mehr als 3 Spielern<select id="vtMode"><option value="auto">automatisch</option><option value="mtt">Turnier</option><option value="pko">Turnier mit Bounty (PKO)</option><option value="cash">Rush &amp; Cash</option></select></label>`; wrap.before(s); el("vtMode").value = VT.mode; el("vtMode").onchange = e => { VT.mode = e.target.value; lsSet("rye-vmode", VT.mode); }; }
+    const wrap = el("vPanel"); if (wrap && !el("vtMode")) { const s = document.createElement("div"); s.className = "vtmode"; s.innerHTML = `<style>.vtmode{margin:0 0 10px}.tv-v{text-align:center;padding:14px 6px}.tv-v .tv-c{font-family:var(--font-mono);font-weight:700;font-size:20px;margin-right:4px}.tv-c.r{color:#c62828}.tv-b{margin-left:16px}.tv-a{font-family:var(--font-display);font-weight:700;font-size:64px;line-height:1.1;margin-top:6px}</style><label class="field" for="vtMode">Tischart<select id="vtMode"><option value="auto">automatisch</option><option value="mtt">Turnier</option><option value="pko">Turnier mit Bounty (PKO)</option><option value="cash">Rush &amp; Cash / Spin &amp; Gold</option></select></label>`; wrap.before(s); el("vtMode").value = VT.mode; el("vtMode").onchange = e => { VT.mode = e.target.value; lsSet("rye-vmode", VT.mode); }; }
   }
   try { vtInstall(); } catch (e) { console.warn("Turnier-Video:", e); }
   // ==VIDEO-END==
